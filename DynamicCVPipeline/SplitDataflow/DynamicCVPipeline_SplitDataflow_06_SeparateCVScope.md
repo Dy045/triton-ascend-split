@@ -696,6 +696,46 @@ void mlir::triton::SeparateCVScopePass::runOnOperation() {
 
 ---
 
+## 四、main-dev 增量变化
+
+### 4.1 `ScopeKind{name, outerMainLoop}` 抽象
+
+旧版 `separateScopes` 有两份几乎对称的代码分别处理 `"CUBE"` / `"VECTOR"` scope。main-dev 引入：
+
+```cpp
+struct ScopeKind {
+  StringRef name;         // "CUBE" / "VECTOR"
+  bool outerMainLoop;     // 是否处于 outer main loop 模式
+};
+```
+
+`separateScopes(funcOp, bool outerMainLoop)` 以及 `matchesScope` / `isPureForScope` / `normalizeRegionOp` / `normalizeNonRegionOp` / `findScopeRelevantUser` 等全部改为接收 `ScopeKind`，同一套逻辑对两种核型复用，差异只体现在 `name` 与 outer 标志上。
+
+### 4.2 outer 事件控制 op 的"双份保留"
+
+```cpp
+// Event descriptors and the scalar count prepass execute identically in both
+// scopes. Their marker belongs only to the scalar control graph, never to the
+// enclosing event loop's tensor payload. Keep the existing block IDs intact.
+static bool isOuterEventControl(Operation *op) {
+  for (Operation *parent = op; parent; parent = parent->getParentOp()) {
+    if (parent->hasAttr(CVPipeline::kOuterEventControl)) return true;
+    if (isa<func::FuncOp, scope::ScopeOp>(parent)) break;
+  }
+  return false;
+}
+```
+
+- `outerMainLoop` 模式下，带 `ssbuffer.outer_event_control` 的 op 是**事件描述符/标量计数预扫**，在 CUBE 与 VECTOR 两个 scope 中行为完全一致，且只属于"标量控制图"，不属于外层事件循环的张量载荷；
+- 因此 `getScopeMatchInfo` 对这类 op 直接返回 `{matches=true, allMatch=true}`——**两边都放一份**，保留原 block id，不参与归一化/中性值替换（`normalizeRegionOp` 里对这类 op 直接 `success` 跳过）；
+- `verifyOuterEventControls` 在拆分前校验：每个 `kOuterEventControl` root 必须满足 `isOuterEventScalarControl(..., allowLoops=true)`（纯标量 op + 只读元数据 load），不满足直接报错失败——防止把张量计算误标成事件控制。
+
+### 4.3 与 OuterEventLoop 的衔接
+
+`SeparateCVScope.cpp` 新增 `#include "ascend/include/DynamicCVPipeline/OuterEventLoop.h"`，outer 模式下 scope 拆分遵循 `OuterEventLoop` 约定的"事件控制双份、张量载荷按核型分"的规则，保证后续 `AddControlFlowCondition` 的 `OuterEventSchedule` 能在两个 scope 中同时找到事件控制链。
+
+---
+
 ## 五、面试要点
 
 1. **为什么要克隆两份再裁剪，而不是直接分类？**

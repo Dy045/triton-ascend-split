@@ -2,10 +2,10 @@
 
 > 源码文件：
 > - 主 Pass：[`third_party/ascend/lib/DynamicCVPipeline/StandardizeOp.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp.cpp)
-> - 子 Pass：[`third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/PatternMatchRewrites.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/PatternMatchRewrites.cpp)、[`StandardizeOp/SplitMatmul.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/SplitMatmul.cpp)、[`StandardizeOp/PackMemref.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/PackMemref.cpp)
+> - 子 Pass：[`third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/PatternMatchRewrites.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/PatternMatchRewrites.cpp)、[`StandardizeOp/SplitMatmul.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/SplitMatmul.cpp)、[`StandardizeOp/PackMemref.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/PackMemref.cpp)、[`StandardizeOp/FuseNZSoftmax.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/FuseNZSoftmax.cpp)
 > - Pattern：[`StandardizeOp/FoldExpandExtCollapse.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/FoldExpandExtCollapse.cpp)、[`StandardizeOp/SplitMatmulPattern.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/StandardizeOp/SplitMatmulPattern.cpp)
 >
-> 子专题：[`StandardizeOp/SplitMatmulPass（02）`](./DynamicCVPipeline_StandardizeOp_02_SplitMatmulPass.md)、[`StandardizeOp/PackMemrefPass（03）`](./DynamicCVPipeline_StandardizeOp_03_PackMemrefPass.md)
+> 子专题：[`StandardizeOp/SplitMatmulPass（02）`](./DynamicCVPipeline_StandardizeOp_02_SplitMatmulPass.md)、[`StandardizeOp/PackMemrefPass（03）`](./DynamicCVPipeline_StandardizeOp_03_PackMemrefPass.md)、[`StandardizeOp/FuseNZSoftmaxPass（04）`](./DynamicCVPipeline_StandardizeOp_04_FuseNZSoftmax.md)
 >
 > 流水线位置：`AddDynamicCVPipelinePass::addPasses` 中 **第 2 个 pass**（`PreCheckAvailable` 之后、`PlanComputeBlock` 之前）
 
@@ -13,13 +13,15 @@
 
 ## 一、这个 Pass 在做什么
 
-在真正做 CV 拆分之前，把 IR 中 `linalg.matmul` 的形态**标准化**，使其成为"可在 CUBE 上独立计算 + 可在 VECTOR 上补齐累加"的形态。由 **3 个子 Pass 顺序执行**：
+在真正做 CV 拆分之前，把 IR 中 `linalg.matmul` 的形态**标准化**，使其成为"可在 CUBE 上独立计算 + 可在 VECTOR 上补齐累加"的形态。由 **4 个子 Pass 顺序执行**（main-dev 新增 FuseNZSoftmax，排在第一位）：
 
-1. **PatternMatchRewrite（基础拆分 + shape 归一化）**：
+1. **FuseNZSoftmax（NZ softmax 融合，main-dev 新增）**：在 950 上把 `matmul → ConvertLayout(Fractal) → Trunc f16 → transpose/reshape → Ext f32 → sub/max/exp/reduce → Trunc fp8 → reshape → transpose` 这一整条 **online-softmax 黄金链** 替换为一个内联的 `hivm.hir.custom`（`kBuiltinOnlineSoftmaxNZName`，VECTOR/PIPE_V/SIMD/AlwaysInline），同时产出 `[16, blocks, 16, 32]` 的 NZ 概率张量、新 running max（f16）与行和（f32）。**收益**：消除 CUBE 输出后一整串 VECTOR 布局转换与逐元素 op，softmax 直接在 NZ 布局上完成，跨核数据量最小；
+2. **PatternMatchRewrite（基础拆分 + shape 归一化）**：
    - `SplitMatmulPattern`（核心）：`a * b + c` 原本写成一个带累加器（bias）的 matmul；拆成 `(a * b) + c` 两步——matmul 只算乘积（累加器用全零张量），加法单独放一个 `arith.addf/addi` op。这样 matmul 的累加器 `L0C` 完全由 CUBE 自己维护，后续拆分才能干净地把 matmul 划给 CUBE、把加法划给 VECTOR；
-   - `FoldExpandExtCollapse`：把 `collapse(ext(expand(x)))` 折叠成直接的 `ext(x)`，减少中间 shape op。
-2. **SplitMatmul（L0C 复用链拆分，独立 Pass）**：基于 `ControlFlowGraph` 做值流图 + 强连通分量（SCC）分析，识别"L0C 累加器复用链"（cascade matmul 链），对需要拆分的链做**链级拆分**，并在"可能不执行（may-not-execute）"的链上插入跨核 SSBuffer 计数器 + `scf.if` 的 **MNE guard**（防止链完全被跳过时输出未定义值）。
-3. **PackMemref（custom op 打包）**：把 `hivm.hir.custom` 与其本地 buffer 一起打包进一个 `scope::ScopeOp`，并打上分析出的 `core_type`，为后续 `OpClassifier` 的核型分类与 scope 拆分提供干净的单元边界。
+   - `FoldExpandExtCollapse`：把 `collapse(ext(expand(x)))` 折叠成直接的 `ext(x)`，减少中间 shape op；
+   - **`ScalarizeFixpipeScale`（main-dev 新增）**：在 cube/vector 规划看到 tensor 生产者之前，把 fixpipe 输出 cast 链里的量化 scale 张量**标量化**（`tensor.extract(0)(mul(a,b))` → `mul(a,b)` 标量），让后续 `FuseNZSoftmax` 的 `MulF(scale)` 变体与 fixpipe 输出 cast 匹配成立；
+3. **SplitMatmul（L0C 复用链拆分，独立 Pass）**：基于 `ControlFlowGraph` 做值流图 + 强连通分量（SCC）分析，识别"L0C 累加器复用链"（cascade matmul 链），对需要拆分的链做**链级拆分**，并在"可能不执行（may-not-execute）"的链上插入跨核 SSBuffer 计数器 + `scf.if` 的 **MNE guard**（防止链完全被跳过时输出未定义值）；
+4. **PackMemref（custom op 打包）**：把 `hivm.hir.custom` 与其本地 buffer 一起打包进一个 `scope::ScopeOp`，并打上分析出的 `core_type`，为后续 `OpClassifier` 的核型分类与 scope 拆分提供干净的单元边界。
 
 **适用性探测的变化（相对旧版本）**：`findMayNotExec` 现在**只打日志、不再设置 `ERRCODE_IGNORED` fallback**——"可能不执行"的 matmul 不再让整个 kernel 回退，而是交给 `SplitMatmulPass` 的 MNE guard 在 IR 层面兜底正确性。
 
@@ -62,6 +64,7 @@
 void StandardizeOpPass::getDependentDialects(DialectRegistry &registry) const {
   createPatternMatchRewritePass()->getDependentDialects(registry);
   createSplitMatmulPass()->getDependentDialects(registry);
+  createFuseNZSoftmaxPass()->getDependentDialects(registry);   // main-dev 新增
 }
 
 void StandardizeOpPass::runOnOperation() {
@@ -69,6 +72,7 @@ void StandardizeOpPass::runOnOperation() {
   if (CVPipeline::hasFallbackAttr(op)) { return; }         // fallback 兜底
 
   OpPassManager pm(op.getOperationName());
+  pm.addPass(createFuseNZSoftmaxPass());                  // 子 Pass 0：NZ softmax 融合（main-dev 新增）
   pm.addPass(createPatternMatchRewritePass());            // 子 Pass 1：基础拆分 + shape 归一化
   pm.addPass(createSplitMatmulPass());                    // 子 Pass 2：L0C 复用链拆分
   pm.addPass(createPackMemrefPass());                     // 子 Pass 3：custom op 打包进 scope
@@ -88,13 +92,13 @@ void StandardizeOpPass::runOnOperation() {
 }
 ```
 
-- 主 Pass 是一个**编排壳**：真正的变换在 3 个子 Pass 里。
+- 主 Pass 是一个**编排壳**：真正的变换在 4 个子 Pass 里（`FuseNZSoftmax` 排第一，先把 softmax 链折叠掉再拆 matmul）。
 - 子 pipeline 失败（rewrite 不收敛 / 拆分失败）→ `ERRCODE_FAILED`；
-- **关键变化**：拆分后若仍有 `kMayNotExec` matmul，**只打日志、不再设置 `ERRCODE_IGNORED` 回退**——"可能不执行"交给 `SplitMatmulPass` 的 MNE guard 在 IR 层面兜底（见 02 子专题）。
+- **关键变化（已存在）**：拆分后若仍有 `kMayNotExec` matmul，**只打日志、不再设置 `ERRCODE_IGNORED` 回退**——"可能不执行"交给 `SplitMatmulPass` 的 MNE guard 在 IR 层面兜底（见 02 子专题）。
 - `getDependentDialects` 显式声明子 Pass 需要的 dialect（linalg/arith/tensor 等），保证翻译单元被正确加载。
-- 注册（L89-L96）：`createStandardizeOpPass()` + `registerStandardizeOpPasses()`（同时注册 `PatternMatchRewritePass`、`PackMemrefPass`、`SplitMatmulPass` 三个子 Pass）。
+- 注册（L62 附近）：`createStandardizeOpPass()` + `registerStandardizeOpPasses()`（同时注册 `FuseNZSoftmaxPass`、`PatternMatchRewritePass`、`PackMemrefPass`、`SplitMatmulPass` 四个子 Pass）。
 
-### 3.2 子 Pass：`PatternMatchRewritePass`（PatternMatchRewrites.cpp L44-L78）
+### 3.2 子 Pass：`PatternMatchRewritePass`（PatternMatchRewrites.cpp）
 
 ```cpp
 void PatternMatchRewritePass::runOnOperation() {
@@ -112,7 +116,7 @@ void PatternMatchRewritePass::runOnOperation() {
   auto *ctx = &getContext();
   RewritePatternSet patterns(ctx);
   patterns.add<SplitMatmulPattern>(ctx, needSplitAll);
-  patterns.add<FoldExpandExtCollapse>(ctx);
+  patterns.add<FoldExpandExtCollapse, ScalarizeFixpipeScale>(ctx);  // main-dev：新增 ScalarizeFixpipeScale
 
   // 跨 for 块的 matmul 依赖要求 pattern 自上而下匹配
   GreedyRewriteConfig config = GreedyRewriteConfig().setUseTopDownTraversal();
@@ -123,9 +127,10 @@ void PatternMatchRewritePass::runOnOperation() {
 }
 ```
 
-- `needSplitAllFuncNme[]{""}`（L42）：当前是空表，正常情况恒为 `false`，是预留的调试开关。
+- `needSplitAllFuncNme[]{""}`：当前是空表，正常情况恒为 `false`，是预留的调试开关。
 - 两个 pattern 一起进 greedy driver，`applyPatternsGreedily` 反复应用直到 fixpoint。
 - **为什么 top-down**：`SplitMatmulPattern` 要处理"外层 for 可能不执行"的场景，且跨 for 块的 cascade matmul 依赖需要先处理外层再处理内层；top-down 保证匹配顺序符合依赖方向。
+- **main-dev 新增 `ScalarizeFixpipeScale`**：把 `tensor.extract(0)` 包裹的量化 scale 乘链逐层降为标量（递归 `scalarizeScale`，对单元素静态张量的 `MulF`/纯 elementwise op 做标量克隆），使 `FuseNZSoftmax` 能匹配 `layout → MulF(scale) → TruncF` 的 fixpipe 输出变体；找不到可标量化路径就 failure，保持原样。
 
 ### 3.3 Pattern：`FoldExpandExtCollapse`（FoldExpandExtCollapse.cpp L42-L96）
 
@@ -246,10 +251,11 @@ std::optional<Operation *> traceChainUser(Value value, bool needSingle,
 `shouldSplitByInput`（L549-L581）：
 1. `isInputFilter` 命中 → 拆；
 2. bias 无定义 op → 拆；
-3. bias 是 `fill(0)` → **不拆**；
-4. bias 是广播且 BT size ≤ `CACHE_TABLE_BUFFER_SIZE`(4096)（`getBTSizeFromValidBroadcastOp`）→ **不拆**（小的广播 bias 直接进 cache table，无需拆分）；
-5. bias 来自 matmul（L0C remain）→ **不拆**；
-6. 其余 → 拆。
+3. **bias 是 `tensor.empty`（main-dev 新增）→ 不拆**（未初始化累加器语义上等价于纯乘积，无需拆出加法）；
+4. bias 是 `fill(0)` → **不拆**；
+5. bias 是广播且 BT size ≤ `CACHE_TABLE_BUFFER_SIZE`(4096)（`getBTSizeFromValidBroadcastOp`）→ **不拆**（小的广播 bias 直接进 cache table，无需拆分）；
+6. bias 来自 matmul（L0C remain）→ **不拆**；
+7. 其余 → 拆。
 
 #### 3.4.6 决策链：`verifyMatmul` + `shouldSplit`（L590-L711）
 
@@ -306,14 +312,18 @@ std::optional<Operation *> traceChainUser(Value value, bool needSingle,
 ## 四、算法流程总结
 
 ```
-StandardizeOpPass（编排壳，3 个子 Pass）
+StandardizeOpPass（编排壳，4 个子 Pass）
+├─ FuseNZSoftmaxPass（NZ softmax 融合，见 04 子专题；仅 950 + 支持 strided inplace）
+│   └─ ConvertLayout(Fractal) → matchScore → matchSoftmaxUsers
+│       → fuseNZSoftmax：整条 online-softmax 链 → hivm.hir.custom
 ├─ PatternMatchRewritePass（top-down greedy）
 │   ├─ SplitMatmulPattern：为每个 matmul 决策 + 拆分
 │   │   决策链：verifyMatmul → searchInArgsChain(外推 for/if)
 │   │          → argsLimitedInMatmul? → mayNotExec? → 输入/输出过滤
 │   │   变换：matmul(a,b,bias) → add(new_matmul(a,b,zero), bias)
 │   │         mayNotExec → 插入 cmp + select 保护 / 打 kMayNotExec
-│   └─ FoldExpandExtCollapse：collapse(ext(expand(x))) → ext(x)
+│   ├─ FoldExpandExtCollapse：collapse(ext(expand(x))) → ext(x)
+│   └─ ScalarizeFixpipeScale：fixpipe 输出 cast 的量化 scale 标量化（main-dev 新增）
 ├─ SplitMatmulPass（L0C 复用链拆分，见 02 子专题）
 │   │   入口：无 kMayNotExec matmul → 直接 return
 │   │   Stage1: ControlFlowGraph + collectL0CReuseUnits(SCC)
@@ -364,3 +374,6 @@ StandardizeOpPass（编排壳，3 个子 Pass）
 
 11. **`PackMemrefPass` 为什么要提前在 StandardizeOp 做 custom op 打包？**
     `hivm.hir.custom` 与其本地 buffer 通过 `bufferization.to_tensor` 链关联，若不先打包进 `scope::ScopeOp`，后续 `OpClassifier` 看到的是一串零散的 buffer 链，难以正确归类核型。提前打包成"一个 op + 若干 buffer"的 scope 单元，并打上分析所得 `core_type`（但 UNDETERMINED 时故意留空，因为 `OpClassifier` 会把任何显式 `core_type` 当权威、不再重新着色），让后续分类与 scope 拆分有干净的边界。
+
+12. **FuseNZSoftmax 为什么放在 StandardizeOp 最前面？**
+    它本质上是一次"跨核边界收缩"：把 CUBE 输出（f16 NZ）之后、VECTOR 上的整条 online-softmax 逐元素链，替换为一个 VECTOR 内联 custom op，直接以 NZ 布局产出 fp8 概率与新的 running state。越早融合，后续 `OpClassifier`/`SplitDataflow` 看到的 op 越少、跨核传输越短（softmax 中间结果不再需要布局来回转换）。放在 PatternMatchRewrite 之前还能避免 `SplitMatmulPattern` 把 softmax 链上游的 matmul 提前拆散、破坏融合匹配模式。

@@ -763,6 +763,78 @@ void InterCoreTransferAndSyncPass::runOnOperation() {
 
 ---
 
+## 四、main-dev 增量变化
+
+### 4.1 outer 事件模式的传输锚点归位
+
+```cpp
+if (knownOpInBlock && CVPipeline::hasOuterMainLoop(module)) {
+  auto loop = knownOpInBlock->getParentOfType<scf::ForOp>();
+  if (loop && loop->hasAttr(CVPipeline::kOuterEventControlCount)) {
+    // A rematerialized scalar may carry another event stage's ID.
+    // Anchor transfers at the direct stage root where its result is visible.
+    for (Operation &root : loop.getBody()->without_terminator()) {
+      if (CVPipeline::getOpBlockId(&root) == targetId) {
+        knownOpInBlock = &root;
+        break;
+      }
+    }
+  }
+}
+```
+
+**问题**：outer 事件循环里，标量被重物化后可能带着**别的 stage 的 block id**（`SplitIfByBlockId` 的 ScalarClosure 克隆、`PreserveControlAttrsCanonicalize` 的算术重写都会产生这类 op）。若传输仍按"found op 所在块"定位插入点，会插到错误 stage 内部/外部。
+
+**修复**：在 `kOuterEventControlCount` 循环中，把传输锚点改到**目标 stage 的顶层 root**（结果真正可见的位置），保证跨核传输/同步插在事件阶段边界上，而不是藏在某个重物化 op 旁边。
+
+### 4.2 fractal dot 操作数的 NZ 物理张量复用
+
+```cpp
+// A fractal dot operand is already NZ. Reuse its physical tensor instead
+// of materializing NZ->ND->NZ on Vector before the L1 transfer.
+if (auto convert = origValue.getDefiningOp<hivm::ConvertLayoutOp>()) {
+  // 校验：src 是 Fractal、dst 是 ND、无 transpose、fractal sizes = {NzDimWidth, blk}、
+  //      ND 形状与期望形状一致、Fractal 源形状 = {N/blk, M/NzDimWidth, NzDimWidth, blk}
+  ndnzValueMapping[origValue] = convert.getSource();
+  return;
+}
+```
+
+**问题**：VECTOR 侧把一个已经是 NZ 布局的 dot 操作数先 `NZ→ND`（给计算用），随后 C→C 传输又要求 NZ，于是再 `ND→NZ`——多两次布局转换。
+
+**修复**：当 `origValue` 的定义 op 是"Fractal→ND 的 `hivm.convert_layout`"且形状/分形尺寸完全匹配时，直接把它映射回 **convert 的 Fractal 源张量**（`ndnzValueMapping[origValue] = convert.getSource()`），传输直接搬物理 NZ 数据，跳过 NZ→ND→NZ 往返。
+
+### 4.3 outer 事件的 ND→NZ 下沉：`planEventLayoutSink` / `sinkOuterEventLayout`
+
+```cpp
+struct EventLayoutSinkPlan {
+  SmallVector<OpResult> results;
+  SmallVector<OpOperand *> leaves;
+};
+
+// 只穿过"同一 VECTOR stage 拥有的 if-result/yield 链"：
+//  - ifOp 单 use、有 else、block id == 本 stage、结果为 VECTOR_ONLY；
+//  - 两个分支的 yield 同槽位值类型一致、定义在 yield 同块；
+//  - 嵌套 if 递归规划；
+//  - 叶子必须是本地纯张量生产者（tensor.empty 不允许单独作叶子）或已完整初始化的 fill/constant；
+//  - 不允许把 memref 读、alloc、传输、同步搬进分支。
+static bool planEventLayoutSink(OpResult result, int blockId, EventLayoutSinkPlan &plan);
+```
+
+```cpp
+// 只下沉"上面刚创建的那条无 padding 链"：
+//   source → reshape → transpose(+empty) → reshape
+// 且链上每个 op：与 if 同块、同 block id、VECTOR_ONLY、pure、
+// 无 transfer_id / crossCoreDeps / memCrossDeps / intraDeps 属性。
+static void sinkOuterEventLayout(OpResult source, Value normalized);
+```
+
+**动机**：跨核传输后，ND→NZ 布局转换被留在事件 payload `scf.if` **之后**，会阻断 VECTOR 侧的融合（布局 op 成了事件边界的"外挂"）。由于 ND→NZ 是纯计算，可以安全下沉到 payload if 的**两个分支内部**——活跃分支算真实布局，非活跃分支 yield 已初始化占位（如 fill 克隆），保持"空事件也发布已初始化占位并归还信用"的语义。
+
+**安全约束**：只匹配**精确的无 padding 链**（reshape/transpose/reshape + 对应空张量），全链 op 都必须无传输/依赖属性；`planEventLayoutSink` 先检查两个分支都能给出合法叶子，再统一改类型与 yield，避免只改一半造成类型不一致。
+
+---
+
 ## 五、面试要点
 
 1. **V→C 和 C→V 为什么用不同的传输指令？**

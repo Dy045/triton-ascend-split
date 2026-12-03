@@ -145,7 +145,7 @@ struct CandidateIf {
 
 级联收敛：因为从后往前删，且删除立即 `op->erase()` 并写入 `erasedOps`，下游消费者先被判定删除，上游生产者再发现"唯一消费者已被删"，也被删除——干净地收敛。
 
-### 3.6 `processCandidate`（L530-L554）
+### 3.6 `processCandidate`（main-dev 增加克隆残留校验）
 
 单候选 if 的处理总控：
 
@@ -155,7 +155,27 @@ struct CandidateIf {
 3. 克隆后重建 MemoryDependenceGraph memGraph(cand.ifOp, aa)；
 4. if (thenNeedsSplit) cleanupSide(thenBlock, memGraph);
 5. if (elseNeedsSplit) cleanupSide(elseBlock, memGraph);
+6. main-dev：校验——若该侧仍需分裂，且清理后仍残留带 kClone 的 matmul → failure
 ```
+
+```cpp
+// A cloned region may contain a matmul even when only its root is tagged.
+static bool hasClonedMatmul(Block &block) {
+  return llvm::any_of(block, [](Operation &op) {
+    if (!op.hasAttr(CVPipeline::kClone)) return false;
+    return op.walk([](linalg::MatmulOp) { return WalkResult::interrupt(); })
+        .wasInterrupted();
+  });
+}
+...
+if ((cand.thenNeedsSplit && hasClonedMatmul(*cand.ifOp.thenBlock())) ||
+    (cand.elseNeedsSplit && hasClonedMatmul(*cand.ifOp.elseBlock()))) {
+  LDBG("cloned matmul remains after cleanup");
+  return failure();                      // 整体 ERRCODE_FAILED fallback
+}
+```
+
+**为什么新增这个校验**：`kClone` 只打在克隆链的**根 op** 上，而根可能是一个 region 容器（如 `scf.if`/`scf.for`），matmul 藏在其中。若清理后某个待分裂侧的克隆体里仍含 matmul，说明"克隆 → 清理"没有收敛到"每个 CUBE 块自洽"的目标态；此时继续 `SplitIfByBlockId` 会产生跨 if 的 CUBE 依赖（后续拆分/同步无法正确表达），必须提前失败回退，而不是带着畸形 IR 往下走。
 
 **关键顺序**：先 processSide 克隆 → **再重建 memGraph** → 再 cleanupSide。因为 `cleanupSide` 的 Rule 3 依赖 `MemoryDependenceGraph::getExecAfter` 的真实内存依赖边，克隆出的新 op 必须参与进 memGraph，才有正确的 exec-after 关系（镜像 `CloneOps` 的 per-loop 重建策略）。
 

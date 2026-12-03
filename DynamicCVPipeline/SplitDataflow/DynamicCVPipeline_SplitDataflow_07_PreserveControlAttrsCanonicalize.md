@@ -321,6 +321,45 @@ void registerPreserveControlAttrsCanonicalizePasses() {
 
 ---
 
+## 四、main-dev 增量变化
+
+### 4.1 标量替换的 block id 继承
+
+```cpp
+void transferBlockIdToInsertedReplacement(Operation *from, Operation *to) const {
+  if (!from || !to || from == to) return;
+
+  // 算术 canonicalization 可能在 block id 分配之后重建指针宽度表达式。
+  // 新标量结果继承被替换 op 的 block，包括 outer-event 控制链之外。
+  bool scalarReplacement =
+      to->getNumResults() != 0 && to->getNumRegions() == 0 &&
+      isMemoryEffectFree(to) &&
+      llvm::all_of(to->getResultTypes(),
+                   [](Type type) { return type.isIntOrIndexOrFloat(); });
+  if (!isTrackedControlFlowOp(from) && !scalarReplacement) return;
+
+  Attribute blockId = from->getAttr(CVPipeline::kBlockId);
+  ...
+  to->setAttr(CVPipeline::kBlockId, blockId);
+  if (scalarReplacement && from->hasAttr(CVPipeline::kOuterEventControl)) {
+    to->setAttr(CVPipeline::kOuterEventControl,
+                from->getAttr(CVPipeline::kOuterEventControl));
+    if (auto core = from->getAttr(CVPipeline::kCoreType))
+      to->setAttr(CVPipeline::kCoreType, core);
+  }
+}
+```
+
+**问题**：canonicalization（如 `arith` 的常量折叠、指针宽度重算）会在 block id 已分配之后重建标量表达式。旧版只为"被跟踪的控制流 op"迁移 block id，新产生的标量替换 op 没有 id——后续按 id 分组的 pass 会把它当成孤立 op，outer 事件尤其敏感（标量计数链断了事件归属）。
+
+**修复**：
+
+1. 识别"**纯标量替换**"：单/多结果、无 region、无内存效果、结果类型是 int/index/float；
+2. 这类替换同样继承 `ssbuffer.block_id`；
+3. 若被替换 op 带 `ssbuffer.outer_event_control`，替换 op 一并继承该标记与 `ssbuffer.core_type`——保证事件控制链在 canonicalization 后仍然完整、可在 `SeparateCVScope` 中被双份保留。
+
+---
+
 ## 五、面试要点
 
 1. **为什么要保留控制流 op 的属性？**

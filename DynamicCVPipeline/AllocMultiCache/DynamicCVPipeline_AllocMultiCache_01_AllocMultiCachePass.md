@@ -132,7 +132,37 @@ AllocMultiCachePass
 
 ---
 
-## 五、面试要点
+## 五、main-dev 增量：`sinkOuterFallbackFills`
+
+`AllocMultiCachePass::runOnOperation` 在 `hasOuterMainLoop(module)` 时，进入两个子 Pass 之前先调用 `sinkOuterFallbackFills(module)`：
+
+```cpp
+// Pure tensor seeds used only by the serial fallback do not need to be live
+// on the scheduled path. Sink them after Cube/Vector scope separation.
+static void sinkOuterFallbackFills(ModuleOp module) {
+  module.walk([](scf::ForOp loop) {
+    if (!loop->hasAttr(CVPipeline::kOuterEventControlCount)) return;
+    auto branch = loop->getParentOfType<scf::IfOp>();
+    if (!branch || branch.getElseRegion().empty() ||
+        loop->getParentRegion() != &branch.getThenRegion()) return;
+    // else 分支里必须确实有一个 outer_event_fallback 循环
+    if (!any_of(fallback.front().getOps<scf::ForOp>(), is kOuterEventFallback)) return;
+    for (fill : branch 所在 block 中 branch 之前的 linalg.fill) {
+      if (fill 纯 tensor 语义、单结果、empty 无动态尺寸、
+          fill 的全部用户都在 fallback 区域内)
+        fill->moveBefore(&fallback.front(), fallback.front().begin());
+    }
+  });
+}
+```
+
+**背景**：outer 事件循环被包在 `scf.if(调度可用?) then {事件循环} else {串行兜底循环}` 里。兜底分支需要的纯张量 seed（fill）如果定义在 `if` **之前**，会一直活着（活跃区间跨越整个调度路径），白白占着 UB。
+
+**做法**：scope 拆分（`SeparateCVScope`）之后、多缓冲分配之前，把"只被 fallback 区域使用、定义在 if 之前、纯 tensor 语义且 empty 无动态尺寸"的 fill **搬进 fallback 分支开头**——调度路径不再为它保留 UB，兜底路径执行时再现场物化。
+
+---
+
+## 六、面试要点
 
 1. **AllocMultiCache 的目标是什么？** 打破跨块依赖的**单缓冲串行**瓶颈：分配 N 块缓冲（默认双缓冲），按迭代奇偶轮换，让 producer 写空闲缓冲、consumer 读已写好缓冲，实现计算与访存重叠。
 

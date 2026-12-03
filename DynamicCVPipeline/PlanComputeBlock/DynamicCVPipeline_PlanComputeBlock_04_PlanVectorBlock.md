@@ -202,6 +202,7 @@ void refineFuseGroup(Block *block, SmallVector<Operation *> &nowFuseGroup,
 - `extractWholeFuseGroup`（L326-L367）：**兜底规则**。无 CUBE 邻接时：
   - 组内无 tensor op → 全部保留（纯标量/索引组，无切割必要）；
   - 有 tensor 且 block 的 terminator 是 `scf.yield`（main-dev 放宽：不再限定 `block->getParentOp()` 必须是 scf.for/while，任何以 yield 结尾的块都适用）→ 若 op 的 loop-carried 依赖定义 op 属于**别的未分配块**（`bm.getBlockIdByOp(defOp) == -1` 且不在本组），说明该 op 依赖跨循环携带值，切掉它及其用户闭包（`collectAllUsersInFuseGroup`）；
+  - **main-dev 新增豁免 `hasEarlierCubeUser`**：若该 loop-carried 值在**同一 block 内、更新 op 之前**已经有一个 CUBE 用户使用它，则当前 VECTOR 用户**不需要**为等待更新 op 而被切出组。原因：值在 CUBE 侧先被读走，VECTOR 侧用到的就是本轮已确定的版本，和更新 op 的合并顺序无关——这条豁免避免了"为了和更新对齐而把 VECTOR 链切碎"的过度切割；
   - 切完若剩余非 tensor → 返回空（整组切掉）。
 - `evictAndRestoreState`（L366-L405）：状态回滚——把被切 op 从组中移除、恢复其用户的入度（`indegree[user]++`）、重置 visited，候选池重建（旧候选 + 被切 op 中入度为 0 者）。**关键**：被切 op 可以再次作为候选被后续组融合。
 
@@ -225,6 +226,45 @@ void reverseRefineFuseGroup(Block *block, SmallVector<Operation *> &nowFuseGroup
 - `findOpsAdjacentFromCube`（L447-L484）沿 `forEachSourceInSameBlock` 找 CUBE 前驱，同样取最小 block id；`collectKeepOpsFromCube`（L486-L509）沿用户方向收集闭包。
 - 为什么两遍都必要：VECTOR 块与 CUBE 块可能互相纠缠（CUBE 输出喂 VECTOR、VECTOR 输出喂 CUBE），单方向切割只能解一边的边界，两遍保证块与 CUBE 的依赖关系"干净"。
 
+### 3.7 循环状态读取归位：`placeLoopStateReads`（main-dev 新增）
+
+```cpp
+static void placeLoopStateReads(Block *body, const MemoryDependenceGraph &graph,
+                                ComputeBlockIdManager &bm) {
+  auto loop = dyn_cast<scf::ForOp>(body->getParentOp());
+  if (!loop) return;
+  auto yield = cast<scf::YieldOp>(body->getTerminator());
+  // 遍历 (iterArg, yield值)：找到"本轮更新 state 的 op"
+  for (auto [state, next] : llvm::zip_equal(loop.getRegionIterArgs(),
+                                            yield.getOperands())) {
+    Operation *update = next.getDefiningOp();
+    if (!update || update->getBlock() != body || !isVectorSimpleOpOrCf(update) ||
+        !isa<RankedTensorType>(state.getType()) ||
+        !llvm::is_contained(update->getOperands(), state))
+      continue;                                   // 必须是"读 state 再写回"的更新 op
+    auto blockId = getOpBlockId(update);
+    if (!blockId) continue;
+    for (Operation *user : state.getUsers()) {
+      // 只归位 f16→f32 的 extf 读取；同块、非更新自身、无环、block id 不同
+      if (!isa<arith::ExtFOp>(user) || user->getBlock() != body ||
+          user == update || !isVectorSimpleOpOrCf(user) ||
+          getOpBlockId(user) == blockId ||
+          willCreateCycle({user}, graph, *blockId, bm))
+        continue;
+      bm.updateBlockId(user, *blockId);           // 改归 update 所在块
+      if (update->isBeforeInBlock(user))
+        user->moveBefore(update);                 // IR 顺序也挪到 update 之前
+    }
+  }
+}
+```
+
+**目的**：循环携带的 tensor state（如 running max 的 f16 副本）在 body 内有一个"更新 op"（读 state + 计算 + yield 回去）。VECTOR 侧通常用 `arith.extf(f16→f32)` 读取上一轮 state。若这个 extf 被分到别的 VECTOR 块，跨块调度就要多一次数据传递。
+
+`placeLoopStateReads` 在 `planVectorBlockId` 之后执行：把满足条件的 `extf` **改归到 update op 所在的 block**（并移动到 update 之前），使"读本轮状态 → 更新状态"在同一块内闭合；后续块的消费者则通过正常的 tensor 依赖拿到转换后的值。
+
+**三个安全条件**：同 block、`willCreateCycle` 无环、目标块 id 有值——任一不满足就保持原样，宁可多一次传输也不破坏块 DAG。
+
 ---
 
 ## 四、算法流程总结
@@ -242,12 +282,14 @@ PlanVectorBlockPass
       │  ├─ 队列空 → 一组完成：
       │  │   ├─ refineFuseGroup（正向切割）
       │  │   │   ├─ findOpsAdjacentToCube：邻接最小 id CUBE 块 → toProcess
-      │  │   │   ├─ 兜底 extractWholeFuseGroup（无 CUBE 邻接时；scf.yield terminator 块）
+      │  │   │   ├─ 兜底 extractWholeFuseGroup（无 CUBE 邻接时；scf.yield terminator 块；
+      │  │   │   │   main-dev：有 earlier CUBE user 时豁免切割）
       │  │   │   ├─ collectKeepOpsToCube（toProcess 上游闭包 + mark 跟班）
       │  │   │   └─ evictAndRestoreState（切掉非 keep，恢复入度/visited/候选）
       │  │   ├─ reverseRefineFuseGroup（反向切割，逻辑对称）
       │  │   └─ 按 segmentOf 分段 → markOpsWithNewId
       │  └─ findCandidates 找下一组（候选空时 byPassNonFusable 绕过 CUBE）
+      ├─ placeLoopStateReads（main-dev：extf state 读取归位到 update 所在块）
       └─ 失败 → fallback
 ```
 
@@ -270,7 +312,7 @@ PlanVectorBlockPass
    被切出的 op 必须回到"未融合"状态：恢复其用户的入度（因为之前融合时减过），重置 visited，让它可以重新进入候选池、被下一组融合。如果不恢复，被切 op 就永远丢失了（既不在本组也不在候选），VECTOR 覆盖就不完整。
 
 5. **`extractWholeFuseGroup` 的兜底规则在解决什么问题？**
-   当组内没有 CUBE 邻接 op 时，正向切割没有依据。兜底检查 loop-carried 依赖：若组内 op 依赖了"属于其他未分配块的循环携带值"（`getLoopCarriedDefOp` 返回的 def 既不在本组也未分配 id），这个 op 的依赖跨了循环边界，必须切掉。这保证 VECTOR 块不会吞下跨循环依赖的 op。main-dev 把触发条件从"仅 scf.for/while 体"放宽为"terminator 是 scf.yield 的任意块"，覆盖更多以 yield 收尾的容器（如自定义 region 块），避免这些块里的跨循环依赖被漏切。
+   当组内没有 CUBE 邻接 op 时，正向切割没有依据。兜底检查 loop-carried 依赖：若组内 op 依赖了"属于其他未分配块的循环携带值"（`getLoopCarriedDefOp` 返回的 def 既不在本组也未分配 id），这个 op 的依赖跨了循环边界，必须切掉。这保证 VECTOR 块不会吞下跨循环依赖的 op。main-dev 把触发条件从"仅 scf.for/while 体"放宽为"terminator 是 scf.yield 的任意块"，覆盖更多以 yield 收尾的容器（如自定义 region 块），避免这些块里的跨循环依赖被漏切；同时新增豁免：若该 loop-carried 值在同一 block 内、更新 op 之前已有 CUBE 用户先读走，当前 VECTOR 用户不再被切出（值版本已确定，无需等待 update 合并）。
 
 6. **"候选空时绕过 CUBE 块"（byPassNonFusable）与 CUBE 分块的"绕行非 CUBE op"是同一个思路吗？**
    是同一思路的镜像。CUBE 分块时，CUBE 等非 CUBE 上游 → 绕过非 CUBE；VECTOR 分块时，VECTOR 等 CUBE 上游 → 绕过 CUBE（且按 CUBE 块整体绕过，因为 CUBE 块是整块调度的）。两处都是为了打破"等待链"上的死锁。
@@ -280,3 +322,6 @@ PlanVectorBlockPass
 
 8. **这个 pass 结束后 IR 的形态是什么？**
    每个 op 都有 `ssbuffer.core_type`（CUBE/VECTOR）和 `ssbuffer.block_id`（正整数），CUBE 与 VECTOR 的 id 是统一编号的。此时"谁跟谁一组"完全确定，下一步 `ReorderOpsByBlockId` 只需要按组搬动 op 顺序即可。
+
+9. **main-dev 的 `placeLoopStateReads` 解决什么调度气泡？**
+   循环携带 state（如 running max 的 f16 副本）在 body 里有"update op"，VECTOR 侧用 `extf` 读上一轮值。若 extf 被贪心分到别的块，跨块流水就要为它多安排一次传输和一个流水级。该函数把 extf 改归 update 所在块（并前置到 update 之前），让"读状态→更新状态"同块闭合；用 `willCreateCycle` 与同块检查兜底，保证只会减少气泡、不会制造环。

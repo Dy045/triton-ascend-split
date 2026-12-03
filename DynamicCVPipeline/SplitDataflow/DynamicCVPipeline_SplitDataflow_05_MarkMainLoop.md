@@ -9,7 +9,14 @@
 
 标记 module 中的"主循环"（main loop）：找出包含 `hivm.fixpipe` 或 `hivm.copy` 的 `scf.for` / `scf.while` 循环，给它们打上 `ssbuffer.main_loop` 属性。这个属性后续会被 `SeparateCVScope`、`AddControlFlowCondition`、`AllocMultiCache` 等 pass 用来识别"核心计算循环"，从而决定多缓冲、同步、流水线控制的具体策略。
 
-**本次更新要点**：
+**本次 main-dev 更新要点（outer main loop 选择）**：
+
+- `hasOuterMainLoop(module)` 为真时，**不再走"含 fixpipe/copy 的循环"启发式**，而是走显式选择：
+  1. **前置校验**：module 内不允许残留 `ssbuffer.outer_main_loop` 提示属性（`kOuterMainLoopHint`）——若 `NormalizeOuterLoop` 没有把它规范化成 `ssbuffer.explicit_main_loop`，直接 `emitError` + `ERRCODE_IGNORED` 回退，**绝不静默退化回最内层循环**（外层流水化是用户显式请求，降级会让性能语义不符预期）；
+  2. **显式主循环集合**：所有带 `ssbuffer.explicit_main_loop` 的 op 必须是 `scf.for`/`scf.while`，且**不允许嵌套**（沿 parent 链检查另一个 explicit 标记 → 报错）；
+  3. **清理嵌套 main_loop 标记**：对每个显式主循环，把其内部嵌套 op 上已有的 `ssbuffer.main_loop` 全部移除（外层调度域优先，内层不能同时被当作主循环）；
+  4. **候选循环跳过**：普通 walk 收集时，若循环的祖先链上有 `kExplicitMainLoop` 或 `kOuterEventFallback`，跳过该循环（显式域内/兜底域内的循环不参与启发式主循环选择）。
+- **本次更新要点（已有）**：
 - 新增 **`scf.while` 循环支持**（与 `scf.for` 同等对待，适配 while 形态的主循环）；
 - 新增 **`isL1Fixpipe` 过滤**：目标是 L1 的 fixpipe（即 C→C 传输，见 04 篇 `handleCubeToCube`）**不算**主循环候选——C2C 走 L1 直传，不经过跨核流水线，不需要 main_loop 化；
 - 收集判断统一走 `CVPipeline::isMainLoopOp` 工具函数（`Common/Utils.h`：for/while 且带 kMainLoop 属性）。

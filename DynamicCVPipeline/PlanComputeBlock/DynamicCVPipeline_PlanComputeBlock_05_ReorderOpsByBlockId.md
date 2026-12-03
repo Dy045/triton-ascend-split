@@ -35,29 +35,23 @@
 | `computeTopologicalOrder` | Kahn 拓扑排序 group；CUBE 起始块优先，VECTOR 块按 tensor compute op 数量稳定排序 |
 | `isStoreLikeWithRegion` | op（或其嵌套区域）内是否有 `hivm.store` / `materialize_in_destination` |
 | `orderInOneCBlock` | 单块内重排：非 VECTOR 块保持原序；VECTOR 块 store 下沉 + Kahn |
-| `kMergeComputeBlockApplied` | `MergeComputeBlockPass` 的标记：若它运行但没合并任何块，本 pass 跳过重排 |
+| `kMergeComputeBlockApplied` | **main-dev 已移除**：`MergeComputeBlockPass` 不再写此标记，本 pass 也不再有"未合并就跳过"的分支 |
 | sync fence 校验 | debug 下验证"同步 op 两侧 op 相对顺序不变" |
 
 ---
 
 ## 三、逐行讲解
 
-### 3.1 主流程：`runOnOperation`（L534-L582）
+### 3.1 主流程：`runOnOperation`
 
 ```cpp
 void ReorderOpsByBlockIdPass::runOnOperation() {
   auto moduleOp = getOperation();
   if (CVPipeline::hasFallbackAttr(moduleOp)) { return; }
 
-  // MergeComputeBlockPass 的标记：运行过但没合并 → 跳过重排
-  if (auto applied = moduleOp->getAttrOfType<BoolAttr>(
-          CVPipeline::kMergeComputeBlockApplied)) {
-    moduleOp->removeAttr(CVPipeline::kMergeComputeBlockApplied);  // 消费标记
-    if (!applied.getValue()) {
-      LOG_DEBUG("Skip reorder: MergeComputeBlock ran but merged nothing");
-      return;
-    }
-  }
+  // main-dev：kMergeComputeBlockApplied 标记机制整体移除——
+  // MergeComputeBlock 不再写该标记，Reorder 每次都会执行（合并与否都由
+  // 拓扑排序自然处理），省去"未合并就跳过"的分支与属性泄漏风险。
 
   auto &aa = getAnalysis<AliasAnalysis>();
   auto memGraph = MemoryDependenceGraph(moduleOp, aa);
@@ -82,8 +76,9 @@ void ReorderOpsByBlockIdPass::runOnOperation() {
 }
 ```
 
-- **`kMergeComputeBlockApplied` 标记处理**：`MergeComputeBlockPass`（ComputeBlockOpt 阶段，在本 pass 之前可能运行）会写这个标记表明"我运行过，且是否真的合并了"。如果合并了，本 pass 需要重排；如果没合并（比如已经是线性顺序），直接跳过省时，且标记被消费（`removeAttr`）避免泄漏到输出 IR。
+- **main-dev 变化**：`kMergeComputeBlockApplied`（`ssbuffer.merge_compute_block_applied`）从 `Utils.h` 删除，本 pass 的"合并未发生就跳过"分支也一并移除。合并是否发生不影响重排正确性，拓扑排序对未合并 IR 同样适用，省掉一个跨 Pass 隐式契约。
 - **重排白名单**：只在 `func.func` 体和 scf 方言结构内的 block 重排。linalg 区域、其他方言的内部 block 不重排（它们的顺序由所属 op 整体移动决定）。
+- **配套新 Pass `ReorderOuterEventCarryPass`**（声明在 `ReorderOpsByBlockId.h`，实现于 `ComputeBlockOpt/MergeOuterVectorBlockPass.cpp` 末尾）：outer main loop 模式下的最终保守排序——把"读旧 carry 值"的 op 排在"写事件"的 op 之前。它由 `SplitDataflow` 与 `AnalyzeDataFlow` 子 pipeline 在 outer 模式下追加调用，与本节的内层重排互不影响。
 
 ### 3.2 单 block 重排入口：`reorderOpsInBlock`（L470-L532）
 
@@ -205,7 +200,7 @@ GroupAdjacencyGraph::GroupAdjacencyGraph(
 
 - **组间边规则**：同组内依赖（`fromIdx == toIdx`）不算，跨组依赖才构成组间 DAG 的边。这就是"CUBE 块 A → VECTOR 块 B"这类调度的依据。
 
-### 3.6 group 级拓扑：`computeTopologicalOrder`（L265-L347）
+### 3.6 group 级拓扑：`computeTopologicalOrder`（main-dev 重写调度策略）
 
 ```cpp
 llvm::FailureOr<SmallVector<int>>
@@ -215,39 +210,71 @@ GroupAdjacencyGraph::computeTopologicalOrder() {
   for (auto [i, groupId] : llvm::enumerate(groupIds)) {
     if (inDeg[i] != 0) continue;
     auto ops = bm.getOpsRefByBlockId(groupId);
-    if (ops.empty() ||
-        getCoreTypeOfSimpleOpOrCf(ops.front()) == CUBE_ONLY) {
+    if (ops.empty() || getCoreTypeOfSimpleOpOrCf(ops.front()) == CUBE_ONLY)
       ready.push_back(i);                          // CUBE 起始块直接就绪
-    } else {
-      startingVectorBlocks.push_back(i);           // VECTOR 起始块进待定区
-    }
+    else
+      startingVectorBlocks.push_back(i);
   }
-  // 稳定排序：tensor compute op 多的 VECTOR 块优先（有更多计算要重叠）
-  constexpr size_t kPriviledgedMaxComputeOpCnt = 1;
+  // main-dev：稳定排序改为"小计算 VECTOR 块优先"（computeOpCnt <= 1 在前）
+  constexpr size_t PRIVILEGED_MAX_COMPUTE_OP_CNT = 1;
   std::stable_partition(startingVectorBlocks.begin(), startingVectorBlocks.end(),
                         [this](unsigned idx) {
                           const auto ops = bm.getOpsRefByBlockId(groupIds[idx]);
                           auto computeOpCnt = 0;
                           for (auto op : ops)
                             if (isTensorComputeOp(op)) computeOpCnt++;
-                          return computeOpCnt > kPriviledgedMaxComputeOpCnt;
+                          return computeOpCnt <= PRIVILEGED_MAX_COMPUTE_OP_CNT;
                         });
   ready.append(startingVectorBlocks);
-  // Kahn：不断弹出就绪组，减后继入度
-  while (!ready.empty()) {
-    auto cur = ready.pop_back_val();
+
+  unsigned head = 0;                               // main-dev：FIFO 游标（原 pop_back 栈式）
+  bool hasCubeRun = false;
+  while (head < ready.size()) {
+    auto cur = ready[head++];
+    if (!bm.getOpsRefByBlockId(groupIds[cur]).empty() &&
+        getCoreTypeOfSimpleOpOrCf(bm.getOpsRefByBlockId(groupIds[cur]).front()) ==
+            CVPipeline::CUBE_ONLY)
+      hasCubeRun = true;
+
     result.push_back(groupIds[cur]);
+    SmallVector<unsigned> nextReady;
     for (unsigned succIdx : succs[cur])
-      if (--inDeg[succIdx] == 0) ready.push_back(succIdx);
+      if (--inDeg[succIdx] == 0) nextReady.push_back(succIdx);
+    // 新就绪组：空组优先
+    std::stable_partition(nextReady.begin(), nextReady.end(),
+                          [this](unsigned idx) {
+                            return bm.getOpsRefByBlockId(groupIds[idx]).empty();
+                          });
+    ready.append(nextReady.begin(), nextReady.end());
+
+    if (!hasCubeRun) {
+      // main-dev：首个 CUBE 组执行之前，重排未消费的 ready 区——
+      // CUBE 组排到最后、小计算 VECTOR 组排到最前（CUBE 的"前奏"先跑）
+      std::stable_partition(
+          ready.begin() + head, ready.end(), [this](unsigned idx) {
+            const auto ops = bm.getOpsRefByBlockId(groupIds[idx]);
+            if (!ops.empty() && getCoreTypeOfSimpleOpOrCf(ops.front()) ==
+                                    CVPipeline::CUBE_ONLY)
+              return false;
+            auto computeOpCnt = 0;
+            for (auto op : ops)
+              if (isTensorComputeOp(op)) computeOpCnt++;
+            return computeOpCnt <= PRIVILEGED_MAX_COMPUTE_OP_CNT;
+          });
+    }
   }
+  ready.clear();
   if (result.size() == n) return result;
-  // 失败诊断：定位 block 所在 region
   ...
   return llvm::failure();
 }
 ```
 
-- **CUBE 优先 + VECTOR 计算量排序**：CUBE 起始块（入度 0）直接进就绪区；VECTOR 起始块按"tensor compute op 数量"稳定排序——计算多的 VECTOR 块优先执行，因为 CUBE 执行时 VECTOR 块的计算能与它重叠（流水线设计意图）。
+- **main-dev 三处调度策略变化**：
+  1. **栈式弹栈 → FIFO 游标**：`pop_back_val()` 改成 `head++` 顺序消费，拓扑序变成确定的 BFS 序（同一层内按发现顺序），不再因为 LIFO 反转导致"后发现的组先跑"；
+  2. **起始 VECTOR 块排序反转**：由"计算多的优先（`> 1`）"改为"小计算优先（`<= 1`）"，让小 VECTOR 组先完成，快速释放依赖、早日把 CUBE 组推上流水；
+  3. **`hasCubeRun` 前置调度**：在**第一个 CUBE 组执行之前**，把 ready 区里的 CUBE 组排到最后、小计算 VECTOR 组排到最前——即 CUBE 首块之前先跑一轮轻量 VECTOR "前奏"（如索引/广播准备），让 CUBE 一启动就能拿到输入，减少首迭代气泡。CUBE 跑起来之后不再干预，由普通 Kahn 序推进。
+- 新就绪组中"空组"（无 op 的占位组）优先，减少无效等待。
 - 失败时输出具体 block 位置（region 索引）便于定位，返回 failure → fallback。
 
 ### 3.7 组内重排：`orderInOneCBlock`（L359-L429）
@@ -323,7 +350,7 @@ static void applyReorder(Block &block, ArrayRef<Operation *> reordered) {
 
 ```
 ReorderOpsByBlockIdPass
-├─ 前置：kMergeComputeBlockApplied 标记检查（合并未发生 → 跳过）
+├─ （main-dev：移除 kMergeComputeBlockApplied 前置检查，总是执行重排）
 └─ walk 每个 Block（白名单：func body / scf 结构内）
    └─ reorderOpsInBlock
       ├─ 1. BlockOpGraph：op 级 DAG（SSA + 内存，嵌套 op 映射到 block 祖先）
@@ -331,9 +358,10 @@ ReorderOpsByBlockIdPass
       │     └─ 容器 op（无 id）从其内部推断；失败发新 id
       ├─ 3. buildReorderedOps
       │     ├─ GroupAdjacencyGraph：op DAG → group 级 DAG（跨组边）
-      │     ├─ computeTopologicalOrder：Kahn
+      │     ├─ computeTopologicalOrder：Kahn（FIFO 游标）
       │     │   ├─ CUBE 起始块直接就绪
-      │     │   └─ VECTOR 起始块按 tensor compute 数量稳定排序
+      │     │   ├─ VECTOR 起始块按 tensor compute 数量稳定排序（小计算优先）
+      │     │   └─ 首个 CUBE 组前：CUBE 押后、轻量 VECTOR 前奏先跑
       │     └─ 每组 orderInOneCBlock：
       │         ├─ CUBE 块 / 无 store → 原序
       │         └─ VECTOR 块 → Kahn，非 store 优先 + 原序决胜（store 沉底）
@@ -362,8 +390,11 @@ ReorderOpsByBlockIdPass
 5. **容器 op（scf.for）的 block id 怎么来？**
    它本身可能没有 id。`collectBlockIds` 从其内部 op 推断：只查 `yield` / `linalg.fill` 这类边界 op，若内部 op 的 id 一致则容器归入该组（`updateBlockId`）；内部 id 不一致或推断失败则发新 id（容器成为独立组）。推断失败发新 id 是安全的——容器作为整体移动，不影响组内成员。
 
-6. **`kMergeComputeBlockApplied` 标记机制的作用？**
-   它是 pass 间协作的"消息通道"：`MergeComputeBlockPass`（ComputeBlockOpt 阶段）合并相邻同类型块后写该标记；本 pass 读取它决定是否重排。若合并没发生（标记为 false），说明顺序已是最优，跳过重排省一次完整图遍历；标记会被消费（remove），避免污染输出 IR。
+6. **`kMergeComputeBlockApplied` 标记为什么在 main-dev 被移除？**
+   该标记是"合并没发生就跳过重排"的省时优化，但它构成隐式的跨 Pass 契约：Merge 必须写、Reorder 必须消费，任何一方漏处理都会让属性泄漏进输出 IR 或让重排被错误跳过。实测收益有限（拓扑排序本身就是线性的），main-dev 直接删除标记与跳过分支——重排总是执行，行为更可预测。
+
+7. **main-dev 的拓扑排序为什么要"首个 CUBE 组前把轻量 VECTOR 押前"？**
+   流水线的第一个 CUBE 组是启动关键路径：它要等输入就绪才能开跑。若在它之前先执行若干小计算 VECTOR 组（多为索引/广播/常量准备），CUBE 一启动就有完整输入，首迭代气泡更小。`hasCubeRun` 保证这个"前奏重排"只在第一个 CUBE 之前生效，之后交回普通 Kahn 序，不影响稳态调度。FIFO 游标替代弹栈则让同层顺序确定、可复现。
 
 7. **sync fence 不变式为什么重要？怎么保证？**
    同步栅栏是核间协作点，两侧 op 相对顺序一旦改变，栅栏语义就错（比如把栅栏前的读放到栅栏后，导致读到旧数据）。保证手段有两层：分块阶段"块不跨同步"（同步 op 独享 id）＋ 重排阶段"同步 op 前后关系不变"（组间 DAG 的边天然约束 + debug 校验兜底）。

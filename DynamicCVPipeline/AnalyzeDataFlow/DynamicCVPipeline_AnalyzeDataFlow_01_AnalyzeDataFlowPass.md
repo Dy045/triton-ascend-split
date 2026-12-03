@@ -21,21 +21,29 @@
 
 `AnalyzeDataFlow` 是**流水线启动后的第一道审计闸门**：6 个子 Pass 分别检查一种不兼容场景，任一命中就 `setFallbackAttr` 回退标准编译，避免后续 Pass 在畸形 IR 上白跑。
 
-**编排顺序**（AnalyzeDataFlow.cpp L46-L56）：
+**编排顺序**（AnalyzeDataFlow.cpp，main-dev：outer 模式插一步 Reorder）：
 
 ```cpp
 pm.addPass(createAnalyzeNamePass());                    // ① 函数名黑名单
 pm.addPass(createAnalyzeScopePass());                   // ② scope 主循环形态
+
+if (CVPipeline::hasOuterMainLoop(module))               // main-dev 新增（outer 模式）
+  pm.addPass(createReorderOuterEventCarryPass());       //    读旧 carry 排在写事件之前
+
 pm.addPass(createAnalyzeArgsPass());                    // ③ 迭代参数跨块使用
 pm.addPass(createAnalyzeFlagPass());                    // ④ 同步 flag 数量
 pm.addPass(createAnalyzeCubeContolFLowInputChainPass()); // ⑤ CUBE 控制流输入链
 pm.addPass(createAnalyzeWhileConditionArgsPass());       // ⑥ while 条件 tensor 依赖
 
 if (failed(runPipeline(pm, module))) {                  // 任一子 pass 失败
-  if (!CVPipeline::hasFallbackAttr(module))
-    CVPipeline::setFallbackAttr(module, ERRCODE_FAILED); // 统一兜底
+  CVPipeline::setFallbackAttr(module, ERRCODE_FAILED);   // 统一兜底
 }
 ```
+
+**main-dev 变化**：
+
+1. **outer 模式追加 `ReorderOuterEventCarryPass`**：在 `AnalyzeScope`（scope 形态检查）之后、`AnalyzeArgs`/`AnalyzeFlag` 等分析之前，再做一次"读旧 carry → 写事件"的保守排序。`SplitDataflow` 阶段已经排过一次（见 SplitDataflow 01 篇），这里在同步插入之后再校正一次——`AnalyzeArgs`/`AnalyzeFlag` 对顺序敏感（flag 数量与 args 跨块使用都按 IR 顺序统计），必须让它们看到稳定顺序；
+2. **`AnalyzeName` 黑名单扩展**（interceptrFunc）：由 4 个扩到 8 个——新增 `parallel_nsa_fwd_kernel`、`fused_chunk_bwd_kernel`、`parallel_nsa_bwd_kernel_dkv`、`flash_varlen_fwd_kernel`。这些 kernel 的结构（函数名命中）会让后续缓存分配/条件生成失败，直接回退；
 
 **共同模式**：6 个子 Pass 都是 **read-only 检查 + 置 fallback 属性**，不重写 IR。通过与否不产生中间产物，只影响"要不要继续走 CV 流水线"。
 

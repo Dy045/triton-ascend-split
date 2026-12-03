@@ -588,7 +588,47 @@ void AddMultiBufferInnerScopePass::runOnOperation() {
 
 ---
 
-## 四、流程总结
+## 四、main-dev 重构：分析层拆分为 AddMultiBufferInnerScopeDepAnalysis
+
+main-dev 把本 Pass 的**依赖分析层**整体迁到独立文件 [`AddMultiBufferInnerScopeDepAnalysis.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AllocMultiCache/AddMultiBufferInnerScopeDepAnalysis.cpp)（672 行），主文件从约 3000 行降到 1345 行，只保留"缓冲插入 + 改写"部分。两边通过头文件 [`AddMultiBufferInnerScopeDepAnalysis.h`](../../../third_party/ascend/include/DynamicCVPipeline/AllocMultiCache/AddMultiBufferInnerScopeDepAnalysis.h) 的 5 个接口通信（详见 04 篇）：
+
+| 接口 | 职责 |
+|---|---|
+| `collectInnerBlockInfo` | 按 `ssbuffer.block_id` 分组收集块内 op；收集跨块 tensor 依赖到 `depValueMap`；`i1Found` 置位触发 fallback；返回 -1 表示上游 block id 非法（负数） |
+| `buildDepUserMap` | 为每个依赖值建立"消费 op"索引（含多 region op 的 yield 隐式依赖） |
+| `cloneAllocTensorsInBlocks` | 把 `bufferization.alloc_tensor` 依赖克隆进消费块，使其可被正常多缓冲包裹 |
+| `runDepAnalysisAndClone` | Phase-1 驱动：首次收集 → memref/i1 fallback → 建 user map → 克隆 empty+fill 模式 → 标量链重物化 |
+| `rematerializeTensorRootedScalarDeps` | 对"根在 tensor 的跨块标量依赖"（`tensor.extract`/`arith.extf` 链）在每个消费块重建局部标量链，使张量部分走常规 tensor 依赖缓冲 |
+
+**两阶段依赖收集（`addInnerMultiBuffer` 主流程）**：
+
+```
+Phase 0：whileOp 且核内缓冲数 > 1 → setupWhileIterArgCounter 预建计数器（旧的 while 被替换，mainLoop 指向新 while）
+Phase 1：runDepAnalysisAndClone
+         ├─ collectInnerBlockInfo（首次）
+         ├─ i1/memref fallback 判定
+         ├─ buildDepUserMap（首次）
+         ├─ 克隆 empty+fill 到消费块（clone 的 ins 链可能引入新的跨块引用）
+         └─ rematerializeTensorRootedScalarDeps（把张量根的标量链局部化）
+Phase 2：重新 collectInnerBlockInfo + buildDepUserMap
+         ├─ 第二次 i1 检查（克隆可能引入 i1 tensor 依赖 → fallback）
+         ├─ 丢弃 Phase-2 中 clone 引入的 memref 依赖
+         ├─ cloneAllocTensorsInBlocks
+         ├─ insertBuffersBeforeLoop（按 valueList 建多缓冲组）
+         └─ processTensorDependencies（逐依赖插入生产/消费结构）
+收尾：whileOp → insertWhileCounterOps
+```
+
+**main-dev 其他行为变化**：
+
+1. **多 region 消费支持**：`buildDepUserMap` / 依赖收集现在遍历 `scf.if`、`scf.while` 等 `>= 2 region` op 的 **yield 操作数**——依赖值即使不是直接 operand（只在 yield 里传），也能被识别为该多 region op 的跨块依赖；
+2. **i1 tensor 依赖 = 暂缓**：任何 tensor 依赖元素类型是 i1 时置 `i1Found`，Phase 2 结束后统一 abort 并 `ERRCODE_IGNORED` 回退（i1 掩码走多缓冲会与后端 i1 表达冲突，暂不支持）；
+3. **非法 block id = 硬失败**：收集到负数 block id 直接返回 -1 → `ERRCODE_FAILED`；
+4. **`getOutermostSsbufferId`**：同块判定使用 op 祖先链上**最外层**的 `ssbuffer.id`，避免多 region op 内部 op（如 ifOp 里的 subview）被误判为跨块消费。
+
+---
+
+## 五、流程总结
 
 ### 4.1 单个 main_loop 的处理流水
 

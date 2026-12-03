@@ -3,6 +3,8 @@
 > 源码文件：`third_party/ascend/lib/DynamicCVPipeline/SplitDataflow/AddBlockIdForControlOps.cpp`
 > 流水线位置：`SplitDataflowPass` 的 7 个步骤中的 **第 1 步**
 
+> **main-dev 流水线变化**：第 1 步之后新增一个条件步骤——若 `hasOuterMainLoop(module)`（outer main loop 模式），插入 `ReorderOuterEventCarryPass`（实现于 `MergeOuterVectorBlockPass.cpp`）。它必须发生在 `InterCoreTransferAndSync` **之前**：此时张量数据流还是显式的（没有同步 op 插入），可以安全地把"读旧 carry 值"的 op 排到"写事件"的 op 之前。`AnalyzeDataFlow` 阶段会再次校验该顺序。同步 op 一旦插入，这条顺序就不能再调整。
+
 ---
 
 ## 一、这个 Pass 在做什么（一句话）

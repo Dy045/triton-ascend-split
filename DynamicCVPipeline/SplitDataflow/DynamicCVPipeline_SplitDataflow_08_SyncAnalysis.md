@@ -170,6 +170,59 @@ analyzeSyncReuse(info, module)
 
 ---
 
+## 四、main-dev 增量变化
+
+### 4.1 flagId 语义扩展：负数 = 无需同步
+
+```cpp
+struct DependencyInfo {
+  ...
+  // A negative ID means this dependency does not require synchronization.
+  int flagId = 0;
+  bool reuseStartEnd = false;
+};
+```
+
+main-dev 之前 `flagId` 只有"正数编号"一种语义。现在引入 **`flagId < 0` = 该依赖被判为冗余，不需要插入同步/flag 传输**：
+
+- `assignDepFlagIds` 里 `initFlagIds` 只给 `flagId >= 0` 的依赖分配连续编号（`flag_id++`），负数保持负数；
+- `analyzeDepLoopInfo` 对 `flagId < 0` 的依赖直接跳过（不参与循环维度复用分析）；
+- 下游 `InterCoreTransferAndSync` 据此跳过同步插入。
+
+### 4.2 `analyzeRedundantEdges`：冗余依赖图分析与裁剪
+
+新增分析函数（声明在 `SyncAnalysis.h`，在 `DataDependencyAnalysisPass` 末尾调用）：
+
+```cpp
+class RedundantEdgeAnalyzer {
+  using Graph = llvm::DenseMap<int, llvm::SmallVector<Edge>>;  // Edge{target, dependency*}
+  void addEdge(int from, int to, DependencyInfo *dep = nullptr);
+
+  void analyze(DataDependencyInfo &info, ModuleOp module) {
+    buildIntraCoreExecutionOrderEdges(info, module);   // 同核相邻块执行顺序边（无 dependency）
+    buildInterCoreDependencyEdges(info);               // V2C/C2V/内存依赖边（带 dependency）
+    analyzeRedundantEdges();
+  }
+};
+```
+
+**建图规则**：
+
+1. **同核执行顺序边**：把参与跨核依赖的所有块按 core 类型分组，沿模块 `PreOrder` walk 记录块 id 出现顺序（跳过循环 op），同核**相邻**块之间连边（`cube[i-1] → cube[i]`、`vector[i-1] → vector[i]`）——表示同一颗核上的块天然按 IR 顺序执行，这是"真"的顺序约束但不需要 flag；
+2. **跨核依赖边**：V2C / C2V / 内存依赖每条都以 `producerBlockId → consumerBlockId` 入图，同时挂上 `DependencyInfo*` 供后续打标。
+
+**冗余判定（`analyzeRedundantEdges`）**：
+
+1. 先拓扑排序（有环 → 直接放弃冗余裁剪，保守保留全部同步）；
+2. 逆拓扑求**可达闭包** `reachable[node]`（含所有后代）；
+3. 对每条**非循环层**（`loopDepth == 0`）的依赖边 `source → target`：若 `source` 还有另一条边指向 `alt`，且 `alt` 可达 `target`，说明 `source → target` 已被"`source → alt → … → target`"这条路径蕴含——标记 `flagId = -1`（无需同步）；
+4. **V2C 边特判** `isRealRedundantVectorToCubeEdge`：若 `source → target` 的另一条路径本身就是"另一条 V2C 边直达 target"，则**不算**冗余（V→C 的每条数据依赖都需要独立 flag/credit，不能因为图上有别的 V→C 边就省掉）；
+5. 记录 `LOG_DEBUG("Redundant edge found: ...")` 便于排查。
+
+**收益**：CUBE/Vector 的跨核同步数量直接决定 flag 带宽与等待开销。大量"同核顺序已保证"或"经中间块间接保证"的依赖被裁掉后，`InterCoreTransferAndSync` 只为真正必要的边插入同步，减少流水线握手次数。
+
+---
+
 ## 五、面试要点
 
 1. **为什么把 flag 复用从 `InterCoreTransferAndSync` 前移到 `DataDependencyAnalysis` 末尾？**

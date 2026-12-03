@@ -18,77 +18,67 @@
 
 `PlanComputeBlock` 只完成了"分块 + 排序"的**第一次分组**。这份分组是保守的（为了保证正确性，块偏碎、块间依赖偏多）。`ComputeBlockOpt` 的任务是**在保持语义不变的前提下优化分块质量**：合并碎片块、把 op 移动到更合适的块、消解块间冗余依赖，最终得到"块少、依赖干净、适合流水重叠"的分块结果。
 
-主 Pass 是一个**大型编排壳**，依次调度 **21 个子 Pass**，每个子 Pass 之间穿插 `ReorderOpsByBlockIdPass`（重排让块的物理顺序跟上新的分组）。
+主 Pass 是一个**大型编排壳**，依次调度**约 19 个子 Pass**。main-dev 大幅精简了 Reorder 穿插（由"每步都重排"改为关键节点重排），并新增 `MergeParallelVectorBlock` / `MergeOuterVectorBlock` 两个合并子 Pass。
 
 ```cpp
-void ComputeBlockOptPass::runOnOperation() {              // L38-L99
+void ComputeBlockOptPass::runOnOperation() {
   ModuleOp module = getOperation();
   if (CVPipeline::hasFallbackAttr(module)) { return; }
 
   OpPassManager pm(module.getOperationName());
 
   // 阶段 A：统一 load/alloc 归属
-  pm.addPass(createUnifyAllocBlockPass());                // L52
-  pm.addPass(createReorderOpsByBlockIdPass());            // L53
+  pm.addPass(createUnifyAllocBlockPass());
+  pm.addPass(createExpLoadPatternPass());
+  pm.addPass(createUBUsageOptPass());
+  pm.addPass(createBroadcastUBOptPass());
+  pm.addPass(createPosMaskPatternPass());
+  pm.addPass(createMergeSameSourceAxisPass());
+  pm.addPass(createMergeSmallBlockPass());
+  pm.addPass(createSinkI1ProducersIntoUsersPass());
+  pm.addPass(createFixpipeOptPass());
+  pm.addPass(createMoveLoadIntoUserPass());
+  pm.addPass(createUnifyStoreBlockPass());
+  pm.addPass(createExpSubfPatternPass());
+  pm.addPass(createMergeSmallBlockPass());
 
-  // 阶段 B：if 合并 + exp-load 模式 + UB 优化
-  pm.addPass(createMergeVectorIfBlockPass());             // L55
-  pm.addPass(createReorderOpsByBlockIdPass());            // L56
-  pm.addPass(createReorderOpsByBlockIdPass());            // L57
-  pm.addPass(createExpLoadPatternPass());                 // L59
-  pm.addPass(createUBUsageOptPass());                     // L60
-  pm.addPass(createBroadcastUBOptPass());                 // L61
-  pm.addPass(createPosMaskPatternPass());                 // L62
-  pm.addPass(createMergeSameSourceAxisPass());            // L63
-  pm.addPass(createReorderOpsByBlockIdPass());            // L64
-  pm.addPass(createMergeSmallBlockPass());                // L65
-  pm.addPass(createReorderOpsByBlockIdPass());            // L66
+  // 阶段 D：大块合并（main-dev 顺序调整：先 Reorder 再 MergeCompute）
+  pm.addPass(createReorderOpsByBlockIdPass());
+  pm.addPass(createMergeComputeBlockPass());
+  pm.addPass(createMergeParallelVectorBlockPass());        // main-dev 新增
+  pm.addPass(createMergeCubeBlockPass());
+  pm.addPass(createMergeInputInitSharedCubeBlockPass());
+  pm.addPass(createReorderOpsByBlockIdPass());
 
-  // 阶段 C：下沉与模式优化
-  pm.addPass(createSinkI1ProducersIntoUsersPass());       // L68
-  pm.addPass(createReorderOpsByBlockIdPass());            // L69
-  pm.addPass(createFixpipeOptPass());                     // L71
-  pm.addPass(createReorderOpsByBlockIdPass());            // L72
-  pm.addPass(createMoveLoadIntoUserPass());               // L73
-  pm.addPass(createUnifyStoreBlockPass());                // L74
-  pm.addPass(createExpSubfPatternPass());                 // L75
-  pm.addPass(createReorderOpsByBlockIdPass());            // L76
-  pm.addPass(createMergeSmallBlockPass());                // L77
-  pm.addPass(createReorderOpsByBlockIdPass());            // L78
-
-  // 阶段 D：大块合并
-  pm.addPass(createMergeComputeBlockPass());              // L80
-  pm.addPass(createReorderOpsByBlockIdPass());            // L81
-  pm.addPass(createMergeCubeBlockPass());                 // L83
-  pm.addPass(createMergeInputInitSharedCubeBlockPass());  // L84
-  pm.addPass(createReorderOpsByBlockIdPass());            // L85
-
-  // 阶段 E：if 内 CUBE 依赖克隆 + if 分裂 + memref 声明搬家 + 拆 scope
-  pm.addPass(createCloneCubeDepInIfPass());               // L87
-  pm.addPass(createSplitIfByBlockIdPass());               // L88
-  pm.addPass(createRelocateMemrefDeclPass());             // L89
-  pm.addPass(createUnpackScopePass());                    // L91
-
-  if (failed(runPipeline(pm, module))) {
-    if (!CVPipeline::hasFallbackAttr(module)) {
-      CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
-    }
-    return;
-  }
+  // 阶段 E：if 内 CUBE 依赖克隆 + if 分裂 + 外层合并 + 收尾
+  pm.addPass(createCloneCubeDepInIfPass());
+  pm.addPass(createSplitIfByBlockIdPass());
+  if (CVPipeline::hasOuterMainLoop(module))
+    pm.addPass(createMergeOuterVectorBlockPass());         // main-dev 新增（outer 模式）
+  pm.addPass(createRelocateMemrefDeclPass());
+  pm.addPass(createUnpackScopePass());
+  pm.addPass(createReorderOpsByBlockIdPass());
 }
 ```
+
+**main-dev 关键变化**：
+
+1. **`MergeVectorIfBlockPass` 移出流水线**（文件保留但不再调度）；
+2. **Reorder 从 9 次减到 3 次**：只在阶段 D 末尾、SplitIf 之前、全流程收尾三处重排。中间各优化子 Pass 只改 block_id、不改物理顺序，依赖分析基于 block id 图而非 IR 顺序，因此无需每步重排；
+3. **`MergeParallelVectorBlock`（新增）**：把"只喂给某个 elementwise VECTOR 块"的独立 VECTOR 块并入该块，让两级 VECTOR 共享同一流水级；
+4. **`MergeOuterVectorBlock`（新增，仅 outer 模式）**：外层事件循环下合并无环 VECTOR 张量依赖，含事件 recurrence seed 下沉与 task-local GM load 识别；
+5. 收尾新增最后一次 `ReorderOpsByBlockIdPass`（在 UnpackScope 之后），保证交付 IR 物理顺序与最终分组一致。
 
 五个阶段的意图：
 
 | 阶段 | 子 Pass | 意图 |
 |---|---|---|
-| A（统一归属） | `UnifyAllocBlock` | 把 `memref.alloc` / `scf.if(fill)` / `memref.subview` 这类"内存声明/初始化"op 统一进消费它们的计算块——声明必须随使用方走 |
-| B（UB 优化） | `MergeVectorIfBlock` / `ExpLoadPattern` / `UBUsageOpt` / `BroadcastUBOpt` / `PosMaskPattern` / `MergeSameSourceAxis` / `MergeSmallBlock` | 围绕 **UB（Unified Buffer，Vector 核的片上缓冲）** 做依赖收紧：把只含 Vector 的 scf.if 并入数据源块、把 load→exp→broadcast 链下沉到用户块（`ExpLoadPattern` 新增）、把 broadcast/posmask 下沉到用户块、把同源轴合并、把小块并入邻居 |
-| C（下沉/模式） | `SinkI1Producers` / `FixpipeOpt` / `MoveLoadIntoUser` / `UnifyStoreBlock` / `ExpSubfPattern` | 把 i1 生产者下沉到用户旁（i1 是小数据，就近省 UB）、fixpipe 优化 matmul-cast-store、load 下沉到用户块、store 并入生产者块、exp-subf 模式统一 |
-| D（大块合并） | `MergeComputeBlock` / `MergeCubeBlock` / `MergeInputInitSharedCubeBlock` | **最激进的一步**：合并相邻 Vector 块（含跨 Cube 克隆破环）、合并 CUBE 块、合并"输入/累加共享"的 matmul 块 |
-| E（if 细化 + 收尾） | `CloneCubeDepInIf` / `SplitIfByBlockId` / `RelocateMemrefDecl` / `UnpackScope` | 先克隆 if 内 CUBE 依赖链使 CUBE 块自洽、再按 block id 分裂 if、跨同步的 memref 声明搬到消费者块、最后拆 scope（还原 PackMemref 打包的 scope 单元） |
+| A（统一归属 + UB 优化） | `UnifyAllocBlock` / `ExpLoadPattern` / `UBUsageOpt` / `BroadcastUBOpt` / `PosMaskPattern` / `MergeSameSourceAxis` / `MergeSmallBlock` | 内存声明随使用方走；围绕 **UB** 做依赖收紧：load→exp→broadcast 链下沉、broadcast/posmask 下沉、同源轴合并、小块并入邻居 |
+| C（下沉/模式） | `SinkI1Producers` / `FixpipeOpt` / `MoveLoadIntoUser` / `UnifyStoreBlock` / `ExpSubfPattern` / `MergeSmallBlock` | i1 生产者就近下沉、fixpipe 链 CUBE 化、load 下沉、store 并入生产者、exp-subf 统一、再并一轮小块 |
+| D（大块合并） | `MergeComputeBlock` / `MergeParallelVectorBlock` / `MergeCubeBlock` / `MergeInputInitSharedCubeBlock` | **最激进的一步**：合并相邻 VECTOR 块（含跨 Cube 克隆破环）、并行 VECTOR 前驱并入、CUBE 块合并（新增"链式 matmul"合并场景）、共享输入/累加的 matmul 块合并 |
+| E（if 细化 + 收尾） | `CloneCubeDepInIf` / `SplitIfByBlockId` / `MergeOuterVectorBlock`（outer）/ `RelocateMemrefDecl` / `UnpackScope` / `ReorderOpsByBlockId` | 先克隆 if 内 CUBE 依赖链、再按 block id 分裂 if、outer 模式合并外层 VECTOR 块、memref 声明搬家、拆 scope、最终重排 |
 
-**为什么 Reorder 反复穿插**：每个子 Pass 都可能改写 block id 归属或改变依赖关系，只有重排后才能让"新的分组"反映到物理顺序，且下一个子 Pass 看到的顺序是"块连续"的。L56-L57（阶段 B 开头）与 L71-L72（FixpipeOpt 之后）两处连续两次 Reorder 是刻意的——一次让块聚拢，第二次处理第一次重排引入的边界情况；特别是 `FixpipeOpt` 之后 main-dev 新增了一次 Reorder（L72），因为 FIXPIPE 链改写了 core_type + block_id，需立即重排才能让后续 `MoveLoadIntoUser` 看到稳定的块顺序。
+**为什么 Reorder 减为 3 次**：main-dev 的依赖分析全部基于 `ComputeBlockIdManager` 的 block id 图（SSA + 内存边按 id 着色），物理 op 顺序只在"需要人读 IR/后端顺序敏感"的节点才同步。这样减少了 9 次全模块重排带来的编译时间，也避免了重排引入的属性同步问题（如 main-dev 修复的 `if` terminator block id 不同步）。
 
 ---
 
@@ -98,7 +88,7 @@ void ComputeBlockOptPass::runOnOperation() {              // L38-L99
 |---|---|
 | UB（Unified Buffer） | Vector 核的片上统一缓冲，所有 Vector 计算的数据必经 UB。UB 优化 = 让"数据生产/消费"尽量靠近同一块，减少 UB 占用窗口 |
 | `ssbuffer.block_id` | 计算块编号。**本 pass 所有子 pass 的本质操作都是"改写 block id"**——把 op 从一个块挪到另一个块 |
-| `kMergeComputeBlockApplied` | `MergeComputeBlockPass` 写给 Module 的标记：记录"运行过 + 是否真的合并"。后续 `ReorderOpsByBlockIdPass` 读取它决定是否跳过重排 |
+| `kMergeComputeBlockApplied` | **main-dev 已移除**：`MergeComputeBlockPass` 不再写该标记，Reorder 也不再据此跳过（重排总是执行） |
 | `kSubBlockId`（`setSubBlockId`） | 合并时给"被并入块"打的原始 id 标记（记录块合并历史，供后续 degrade/传输 pass 使用） |
 | `DependencyCycleDetector` | 复用 PlanComputeBlock 的 DFS 环检测：**任何块合并都必须先验证不产生环** |
 | `BufferCountManager` | 统计模块内 InterCore/IntraCore 缓冲数量，`MergeComputeBlock` 用它做门控（缓冲太少则不值得合并） |

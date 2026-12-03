@@ -391,7 +391,32 @@ for (auto &entry : mainLoopIdMap) {
 
 ---
 
-## 四、流程总结
+## 四、main-dev 重写（旧实现见 Legacy）
+
+> **注意**：本篇 3.x 的逐行讲解描述的是**上游旧实现**。main-dev 把旧实现原样搬到 [`UpdateLoopIterTimesLegacy.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateLoopIterTimesLegacy.cpp)（1388 行），默认路径换成新实现（735 行，约为旧版 1/3）。
+
+### 4.1 新实现的结构
+
+| 函数 | 职责 |
+|---|---|
+| `collectIfOps(forOp, ifOps, filter)` | 按可配置 filter 收集 for 体内的 if（默认全收） |
+| `UpdateWhileLoopCondition` | while 专用：按 per-block 计数器重写 before 区条件 |
+| `replaceForOpCounterInIfOps` | 用 if 对应的块计数器替换 if 体里的归纳变量引用 |
+| `GetMainLoopIdToLoopOpMap` | main_loop id → {CUBE loop, Vector loop}（两侧锁步扩展迭代） |
+| `isMainLoopIterArg` / `traceToMainLoopIterArg` | 追溯到主循环 iter_arg（判断值是否循环携带） |
+| `findIfOpCounter` / `collectIfOpCounters` | if → 其块计数器 Value |
+| `collectTensorIterArgDeps` | tensor iter_arg 的跨迭代依赖收集（保留旧语义） |
+| `runOnOperation` | 主流程：收集主循环 → 计算扩展倍数 → 克隆 for 换 upperBound / 重写 while 条件 |
+
+### 4.2 与旧实现的关键差异
+
+1. **依赖块级计数器而非逐边计数**：迭代扩展所需"依赖距离"直接由 `blockCounterSlots` / `CrossCoreBlockEdge` 的块级计数推导，不再依赖旧版逐边计数变量；
+2. **更短的扩展链**：旧版把 ifCount / requiredBuffers / 分数交叉相乘尽量收敛到少数 helper，新实现 735 行完成同样职责，可读性与维护成本显著下降；
+3. **Legacy 完全兼容**：旧版的分组（`GetMainLoopIdToLoopOpMap`）、`ComputeMainLoopTimes`、`UpdateForLoopIteration`、while 条件克隆合并等逻辑在 Legacy 文件中逐行保留。
+
+---
+
+## 五、流程总结
 
 ### 4.1 处理流水
 

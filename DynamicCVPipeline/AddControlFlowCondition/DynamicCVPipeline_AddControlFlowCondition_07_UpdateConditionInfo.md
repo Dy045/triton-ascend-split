@@ -988,7 +988,67 @@ int UpdateConditionInfoPass::updateForOpYield(scf::ForOp forOp) {
 
 ---
 
-## 四、流程总结
+## 四、main-dev 重写：块级计数 + preload 方案（旧实现见 Legacy）
+
+> **注意**：本篇 3.x 的逐行讲解描述的是**上游旧实现**（逐依赖边 SSBuffer 计数 + flowOpt）。main-dev 把旧实现原样搬到 [`UpdateConditionInfoLegacy.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateConditionInfoLegacy.cpp)（2129 行），供 legacy kernel / outer 模式使用；默认路径改为**新 preload 方案**（2645 行）。下文概述新方案的核心设计。
+
+### 4.1 数据结构（AddControlFlowCondition.h）
+
+```cpp
+// Slot of the SSBuffer counter owned by one ssbuffer.if computation block.
+struct BlockCounterSlot {
+  int slot = -1;          // slot index, 0 based
+  int byteOffset = 0;     // byte offset of the counter in the ssbuf area
+  bool isVector = false;  // true when the block runs on the vector side
+  int blockId = -1;       // block id of the owning ssbuffer.if
+};
+
+// Cross-core dependency edge between two ssbuffer.if computation blocks.
+struct CrossCoreBlockEdge {
+  scf::IfOp producer;
+  scf::IfOp consumer;
+  int bufferNum = 1;      // buffer depth of this edge
+};
+
+struct ControlFlowConditionInfo {
+  ...
+  llvm::DenseMap<scf::IfOp, BlockCounterSlot> blockCounterSlots;
+  llvm::DenseMap<scf::IfOp, llvm::SmallVector<CrossCoreBlockEdge>> crossCoreBlockEdges;
+  llvm::SmallVector<std::pair<scf::IfOp, int>> preloadVectorBlocks;  // (block, level)
+  llvm::SmallVector<std::pair<scf::IfOp, int>> preloadCubeBlocks;
+  llvm::DenseMap<Operation *, OuterSweepPlan> outerSweepPlans;      // outer 模式
+  struct OuterSweepPlan { int drain = 0; bool groupGrants = false; };
+};
+```
+
+### 4.2 计数槽布局
+
+```cpp
+// Block level counters start right after the area that used to hold the
+// per-dependency-edge counters (3 edges * 8 bytes). Each block owns one slot,
+// a vector block keeps a second copy at slot + VECTOR_SSBUF_OFFSET.
+static constexpr int SSBUF_BLOCK_COUNTER_BASE = 24;
+static constexpr int SSBUF_BLOCK_COUNTER_STRIDE = 8;
+static constexpr int kPipeSFlagId = 15;   // 跨核传输 flag 0..14，15 专用于 PIPE_S
+```
+
+- **旧方案**：每个依赖边（组）一个 4B 计数槽，地址 `i*4` / `1024+i*4`；
+- **新方案**：每个**计算块**一个 8B 计数槽（`base=24, stride=8`），Vector 块在 `+1024` 处有第二份（双 Vector 核各自读写）；前 24B 保留给旧的逐边计数（兼容/过渡）；
+- **块级边构建 `buildCrossCoreBlockEdges`**：把 op 级 `crossCoreDependentMap` 聚合到块级——一个依赖组的 producers 若分布在多个块，**每个块生成一条边**（该块的 producer op 数作为 `bufferNum`）；同一对 `(producerIf, consumerIf)` 多条边取**最严格（最小）深度**；`producerIf == consumerIf` 的组内边跳过（计数器差恒 0，无信息）。
+
+### 4.3 preload 就绪条件与 PIPE_S
+
+- **`preloadVectorBlocks` / `preloadCubeBlocks`**：参与跨核依赖的计算块按**层（level）**排序——开启依赖链的块在第 1 层，同层块相邻；preload 条件把每个块与**同核更高层块**的计数器比较（`counter(block) >= counter(higherLevel) - depth` 形式），保证块在执行前其缓冲区已由上游准备好；
+- **PIPE_S（flag 15）**：计数槽初始化前后插入 `sync_block_wait/set` 对，用统一 flag 15 把 CUBE/Vector 两侧的计数器初始化对齐——替代旧的"每个主循环单独插 PIPE_S"（Legacy 里 `insertPipeSForMainLoopOp` 的四象限布局）；
+- **outer 模式**：`outerSweepPlans` 记录每个外层循环的 `{drain, groupGrants}`，用于外层事件消费/信用分发的扫掠计划（与 `OuterEventSchedule` 配合）。
+
+### 4.4 保留的旧路径能力
+
+Legacy 实现完整保留：`allocSSBuffer`（逐组 4B 槽）、`setCrossCoreCondition`（`loaded>0` / `loaded<producer_num`）、`setIntraCoreCondition`、`setFlowOptCondition`（DAG 深度 3 重叠）、`combineConditions`（And + 重建 if + 更新 yield）、while 条件重映射等。黑名单 kernel 与 outer 模式继续使用，保证行为与上游逐位一致。
+
+---
+
+## 五、流程总结
 
 ### 4.1 UpdateConditionInfo 的流水
 

@@ -449,7 +449,39 @@ static bool checkCanWrap(ModuleOp module,
 
 ---
 
-## 四、流程总结
+## 四、main-dev 增量变化
+
+### 4.1 `packSsbufIfCondition` 拆分：先填 else、再搬 def-chain
+
+```cpp
+// Pack ssbufIf's condition there, next to the ssbufIf.
+//
+// The def-chain of the condition is moved inside the wrapper, next to the
+// ssbufIf. The ops that are used outside of the wrapper, e.g. the flag of the
+// loop that the else block of the wrapper yields, have to stay where they
+// are: opHasOnlyLocalUses checks that, so the else block of the wrapper must
+// be filled before the def-chain is moved.
+static void packSsbufIfCondition(scf::IfOp ssbufIf, scf::IfOp splittedIf,
+                                 scf::IfOp newIfOp);
+```
+
+**顺序约束**：条件 def-chain 的搬运（`moveDefChainBefore` 等）会把"只被条件使用"的 op 搬进外层 if；但外层 if 的 **else 分支**需要 yield 循环的 flag（该 flag 可能定义在 def-chain 里，且被包装外使用）。若先搬 def-chain 再建 else，`opHasOnlyLocalUses` 检查会把"被 else 间接使用"的 op 误判为"仅局部使用"而搬走，造成 else 引用越界。main-dev 把打包条件拆成独立函数并**强制顺序**：`buildNewIfElse`（含 else 填充）完成之后，才调用 `packSsbufIfCondition` 搬 def-chain。
+
+### 4.2 outer 事件循环内跳过包装
+
+```cpp
+if (isa<scf::WhileOp>(loopOp)) return WalkResult::skip();
+// An inactive phase is still one logical event. Every block must execute
+// its normal ready/credit protocol and advance its private state once;
+// hoisting the payload guard would bypass that protocol for empty phases.
+if (loopOp->hasAttr(kOuterEventControlCount)) return WalkResult::skip();
+```
+
+**原因**：outer 事件循环里"空事件"也是**一个逻辑事件**——每个块必须完整走一遍 ready/credit 协议并推进自己的状态。若像普通主循环那样把 ssbuffer.if 的载荷守卫提升（hoist），空事件会跳过协议、状态不推进，后续事件的计数全部错位。因此 outer 事件循环内的 ssbuffer.if **不做 splitted_if 包装**。
+
+---
+
+## 五、流程总结
 
 ### 4.1 SplittedIfWrapSsbufIf 的流水
 

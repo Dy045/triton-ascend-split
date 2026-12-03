@@ -117,13 +117,12 @@ void PreCheckMatmul::runOnOperation() {
 - 只要找到**至少一个** matmul 就通过。`interrupt()` 同样提前终止。
 - 没有 matmul 意味着这个 kernel 是纯 vector 计算（elementwise、reduction 等），CV 拆分没有 Cube 侧可并行，回退。
 
-### 3.4 子 Pass 3：`PreCheckDisablePreload`（PreCheckDisablePreload.cpp L38-L95）
+### 3.4 子 Pass 3：`PreCheckDisablePreload`（main-dev：黑名单已清空）
 
 ```cpp
-// 这些函数已知不支持 3-preload（显式多缓冲）
-static const llvm::SmallVector<llvm::StringRef> kBlacklistFuncNames = {
-    "_attn_bwd", "kernel_sdpa_fwd", "_swa_paged_decode_kernel",
-    "paged_decode_fd_kernel"};
+// main-dev：原名单（_attn_bwd / kernel_sdpa_fwd / _swa_paged_decode_kernel /
+// paged_decode_fd_kernel）已全部移除，当前为空调试表
+static const llvm::SmallVector<llvm::StringRef> kBlacklistFuncNames = {};
 
 void PreCheckDisablePreload::runOnOperation() {
   ModuleOp module = getOperation();
@@ -138,16 +137,7 @@ void PreCheckDisablePreload::runOnOperation() {
     return WalkResult::advance();
   });
 
-  if (!foundBlacklistFunc) { return; }     // 名单外 → 保持默认 3-preload
-
-  // 特例：kernel_sdpa_fwd 显式配置了 3-preload（intra=3, inter=2）时保持
-  if (foundBlacklistFunc.getSymName() == "kernel_sdpa_fwd") {
-    auto intra = module->getAttrOfType<IntegerAttr>(CVPipeline::kIntraBufCount);
-    auto inter = module->getAttrOfType<IntegerAttr>(CVPipeline::kInterCoreBufCount);
-    if (intra && inter && intra.getInt() == 3 && inter.getInt() == 2) {
-      return;                               // 显式 3-preload → 不降级
-    }
-  }
+  if (!foundBlacklistFunc) { return; }     // 名单为空 → 恒保持默认 3-preload
 
   // 降级：禁用 3-preload，退回双缓冲
   BufferCountManager bufferCountManager(module);
@@ -156,10 +146,9 @@ void PreCheckDisablePreload::runOnOperation() {
 }
 ```
 
-- 名单里的 4 个函数是 Attention 系列的 kernel（flash-attn 前向/反向、swa paged_decode 等），这些 kernel 的 buffer 依赖复杂，3-preload（3 份 buffer 交替）可能超 UB 容量或破坏同步。
-- `setBufferCount` 会往模块属性 `ssbuffer.intra_buf_count` / `ssbuffer.inter_core_buf_count` 写入 2 / 1，`AllocMultiCache` 按此分配多缓冲。
-- **特例**：`kernel_sdpa_fwd` 如果前端已显式指定 `intra=3, inter=2`，说明该路径经过验证可行，不降级。
-- 注意：`_attn_bwd` 也依赖 `AddDynamicCVPipeline` 失败重试时的 buffer 修改（见主流程：重试时同样设置 2/1），两处策略一致。
+- **main-dev 变化**：黑名单清空（4 个 Attention kernel 全部移出）——这些 kernel 的多缓冲容量/同步问题已由后续 Pass 的 UBOverflowChecker、flux 条件与新的 preload 方案覆盖，不再需要"预检降级"；`kernel_sdpa_fwd` 的"显式 3-preload 例外"分支也一并删除（名单空后不可达）；
+- 机制保留：命中名单时通过 `BufferCountManager::setBufferCount` 把模块属性 `ssbuffer.intra_buf_count` / `ssbuffer.inter_core_buf_count` 改为 2 / 1，`AllocMultiCache` 按此分配；
+- 注意：`AddDynamicCVPipeline` 失败重试时同样把缓冲数降为 2/1（见主流程），与这里策略一致，构成两级降级兜底。
 
 ---
 

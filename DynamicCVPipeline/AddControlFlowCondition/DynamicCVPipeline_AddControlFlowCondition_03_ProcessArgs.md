@@ -310,7 +310,54 @@ static LogicalResult processSharedArgsInForOp(
 
 ---
 
-## 四、流程总结
+## 四、main-dev 增量：outer 事件控制状态机（`processOuterEventControl`）
+
+### 4.1 为什么不能逐 arg 拆分
+
+```cpp
+// Event control is a coupled state machine: updating task may read phase,
+// while updating phase may read j and the current task's bounds. Cloning each
+// argument independently would mix different compute blocks' event positions.
+// Collect the complete scalar update graph before changing any of its uses.
+static LogicalResult
+collectOuterEventControlChain(scf::ForOp loopOp, unsigned stateCount,
+                              SmallVectorImpl<Operation *> &orderedOps);
+```
+
+外层事件循环的标量控制变量（task / phase / j / bounds 等）互相依赖，构成一个**耦合状态机**：
+
+- 更新 `task` 的表达式可能读 `phase`；
+- 更新 `phase` 的表达式可能读 `j` 和当前 task 的边界；
+- 若按普通共享 iter_arg 的做法**逐 arg 独立克隆**，每个克隆只看自己那条 def 链，会把不同计算块的事件位置混在一起（如 A 块克隆读到 B 块上一阶段的 phase），状态机语义被破坏。
+
+### 4.2 处理方式
+
+`ProcessArgs` 在入口分派：
+
+```cpp
+if (isa<scf::ForOp>(op) && op->hasAttr(kOuterEventControlCount))
+  return processOuterEventControl(cast<scf::ForOp>(op), info);
+```
+
+`processOuterEventControl` 的做法：
+
+1. **整体收集**：`collectOuterEventControlChain` 从 loop yield 的前 `stateCount` 个标量结果出发，沿定义链 BFS，收集**完整的状态更新图**（`orderedOps`）——在改动任何 use 之前先看清全貌；
+2. **合法性校验**：若链上捕获了 `argNumber > stateCount` 的循环参数（即 payload 参数），直接 `emitError` 失败——事件控制不允许依赖张量载荷；
+3. **整体克隆 + 重定向**：把整张状态机图克隆给每个非 owner 块（配 `argRemapping` / `resultMapper`），`replaceIterArgsInBlock` 把块内引用的共享 iter_arg 换成各自的影子 arg，确保克隆链永不读 owner 块更新后的值；
+4. **结果登记**：`Info{originalArgIndex, newArgIndex, resultNumber, nonOwnerBlockId}` 逐条记录，供后续 `UpdateLoopOps` 的 extra iter_arg 规划与 `UpdateConditionInfo` 的 outer 扫掠计划使用。
+
+### 4.3 与普通共享 arg 的差异
+
+| 维度 | 普通共享 iter_arg | outer 事件控制 |
+|---|---|---|
+| 克隆粒度 | 逐 arg（每个 arg 一条 def 链） | 整个状态机图（耦合标量一起克隆） |
+| 前置收集 | `findYieldDefiningOp` 单点 | `collectOuterEventControlChain` 全图 BFS |
+| 校验 | 无 payload 限制 | 禁止捕获 payload 参数（`argNumber > stateCount` 直接报错） |
+| 结果记录 | `SharedArgInfo` | `SharedArgInfo` + 状态机整体 `Info` |
+
+---
+
+## 五、流程总结
 
 ### 4.1 ProcessArgs 的流水
 

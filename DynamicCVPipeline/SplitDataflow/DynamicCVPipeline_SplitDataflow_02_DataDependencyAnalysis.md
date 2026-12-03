@@ -821,6 +821,48 @@ void DataDependencyAnalysisPass::runOnOperation() {
 
 ---
 
+## 四、main-dev 增量变化
+
+### 4.1 `isUsedByMatmulAB`：fill/empty 依赖的"输入侧"过滤
+
+`tensor.empty` / `linalg.fill` 只有在"只被 CUBE 当作累加器初值"时才适合作为跨核依赖的传输对象；若它还会作为 matmul 的 **A/B 输入**（`operandNumber < 2`），语义上它必须能被 VECTOR 重算或保持本地，不能走 CUBE 传输。
+
+```cpp
+bool DataDependencyAnalysisPass::isUsedByMatmulAB(Operation *op) {
+  // 从 op 的结果出发做 use 图 BFS：
+  //   - 遇到循环：把 use 映射到 region iter_arg 继续追；
+  //   - 遇到 VECTOR 用户：跳过（VECTOR 侧的使用不影响 CUBE 传输判断）；
+  //   - 遇到 matmul 且操作数位置 < 2：命中，返回 true；
+  //   - 其余用户：把其结果加入 worklist。
+}
+```
+
+接入点：`isValidValueForDependency`（或同类判定）对 `tensor.empty` / `linalg.fill` 额外要求"`getSsbufferCoreType == CUBE` 且 `!isUsedByMatmulAB(op)`"——防止把"既当累加器又当乘法输入"的共享张量当作纯跨核依赖处理。
+
+### 4.2 `isFixpipeOutputCastValue`：非 ND 的 fixpipe 输出也可作依赖
+
+```cpp
+// A FIXPIPE output cast may produce a non-ND tensor. Accept it as a dependency
+// only when the shared capability matcher proves the full producer chain and
+// OpClassifier kept every folded operation on CUBE.
+static bool isFixpipeOutputCastValue(mlir::Value value) {
+  auto info = CVPipeline::matchFixpipeOutputCast(value.getDefiningOp());
+  return info && info->writesNZ &&
+         getSsbufferCoreType(info->matmulOp) == ssbufferCoreTypeCubeAttr &&
+         llvm::all_of(info->foldedOps, [](Operation *op) {
+           return getSsbufferCoreType(op) == ssbufferCoreTypeCubeAttr;
+         });
+}
+```
+
+用途：形状校验（`isValidShapeForDependency`）原本只接受 ND 张量；fixpipe 输出 cast 可能产出非 ND（如 NZ16）结果，直接拒绝会漏掉真实依赖。现在用 `matchFixpipeOutputCast` 证明"完整 producer 链 + 全部 folded op 都在 CUBE"，才把它当作合法依赖值——依赖分析的形状口径与 `OpClassifier` 的 fixpipe 定色口径保持一致。
+
+### 4.3 outer 事件循环的阶段收集
+
+`hasOuterMainLoop(module)` 时，`runOnOperation` 额外对带 `kOuterEventControlCount` 的 `scf.for` 做一次**阶段 op 收集**：先按块 id 建空 stage 桶（只统计顶层 root），再对每个顶层 root 做 `PreOrder` walk，把嵌套 op 归入其 id 对应的 stage。原因：事件守卫内可能有"被重物化的标量 op"带别的 stage id，若按后序 walk 收集，同一个 id 会出现多段不连续 run，只保留最后一段会丢掉它的 matmul 与跨核边。收集后为每个 stage 选定"直接 root"作为同步插入锚点。
+
+---
+
 ## 五、面试要点
 
 1. **为什么 `tensor.empty`/`linalg.fill` 不能作为依赖 source？**

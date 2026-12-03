@@ -26,7 +26,7 @@
 | `ssbuffer.clone`（`kClone`） | 克隆 op 上记录源 block_id 的标记；`cleanupClonedOps` 依据它识别要清理的克隆 op |
 | `blockOps` / `idsInOrder` | `collectOpsByBlockId` 按 block_id 收集主循环直接子 op；`getBlockIdsInOrder` 取块 id 的出现顺序（主循环体 op 的物理顺序） |
 | `IRMapping` / `valueMap` | 克隆时建立 旧值→新值 映射；`cloneOpWithMapping` 先把**所有已克隆值**灌进 mapper 再 `builder.clone`，保证跨 op 依赖正确 |
-| `yieldValues` | 主循环 body terminator（`scf.yield`）的 operand 集合；`updateCloneMapping` 跳过这些值不重映射（它们是 loop-carried 迭代参数，不是本块产物） |
+| `yieldValues` | **main-dev 已移除**：旧版为 `updateCloneMapping` 收集主循环 yield operand 作为"不重映射"集合；新版 `curOps` 本身不含主循环 terminator，yield 天然不被处理，无需该集合 |
 | `topologicalSort` | 拓扑排序 `curOps`，保证克隆后 op 依赖顺序正确 |
 | `MemoryDependenceGraph` | CUBE 侧清理时用别名分析（`AliasAnalysis`）构建的存储依赖图，`getExecAfter(op)` 得到"必须排在 op 之后执行"的 op 集合 |
 | `sameBlockIdExecAfter` | 预计算的"同 block_id 且 exec-after 当前 op"集合；判断无结果 op 能否删除 |
@@ -165,19 +165,14 @@ cloneOpsForBlock(int curId, SmallVector<Operation *> &curOps,
 - `updateCloneMapping` 递归更新 operand：不在 yieldValues 里的旧值按 valueMap 重映射；**yield operand 跳过**——它们是 loop-carried 迭代参数，引用的是"本迭代的块外值"，不应指向克隆副本；
 - 最后拓扑排序保证克隆链依赖序。
 
-### 3.4 克隆的 op 映射：updateCloneMapping / cloneOpWithMapping（L55-L110）
+### 3.4 克隆的 op 映射：updateCloneMapping / cloneOpWithMapping（main-dev 简化）
 
 ```cpp
 static LogicalResult
-updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap,
-                   const llvm::DenseSet<Value> &yieldValues) {
+updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap) {
   ...
   for (OpOperand &operand : op->getOpOperands()) {
-    // Only skip if this operand is a yield value from the main_loop body.
     Value v = operand.get();
-    if (yieldValues.contains(v)) {
-      continue;
-    }
     auto it = valueMap.find(v);
     if (it != valueMap.end()) {
       if (it->second.getType() != v.getType()) {
@@ -186,11 +181,11 @@ updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap,
       operand.set(it->second);
     }
   }
-  // 递归处理嵌套 region
+  // 递归处理嵌套 region（嵌套 yield 也更新）
   for (Region &region : op->getRegions()) {
     for (Block &block : region) {
       for (Operation &nestedOp : block) {
-        if (failed(updateCloneMapping(&nestedOp, valueMap, yieldValues))) {
+        if (failed(updateCloneMapping(&nestedOp, valueMap))) {
           return failure();
         }
       }
@@ -199,6 +194,8 @@ updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap,
   return success();
 }
 ```
+
+**main-dev 关键简化**：旧版把所有主循环 `scf.yield` 的 operand 预先收集进 `yieldValues`，重映射时逐个跳过；新版 `cloneOpsForBlock` 的 `curOps` 本身**不含主循环 terminator**（克隆范围界定已保证），`yield` 天然不会被处理——少一次 O(#yield) 扫描与逐 operand 的集合查询。嵌套 if/for 内的 yield 仍然要更新（它们引用块内中间值，必须跟着克隆走）。
 
 ```cpp
 static Operation *cloneOpWithMapping(Operation *op, OpBuilder &builder,
@@ -379,7 +376,7 @@ CloneOpsPass::runOnOperation
 
 3. **克隆后为什么还要清理？** 克隆是"全量复制先前 block"，但同步/搬移类 op（sync_block_wait/set、fixpipe）**重复出现会重复握手/重复搬移**，必须只保留一份。CUBE 侧因为有存储依赖（搬移顺序敏感），需要 `MemoryDependenceGraph` 判 exec-after；Vector 侧纯 SSA，看 use_empty 即可。
 
-4. **updateCloneMapping 为什么跳过 yieldValues？** `scf.yield` 的 operand 是 loop-carried 迭代参数（指向外部或上一次迭代的值），不是本块产物，不应被重映射到克隆副本。嵌套 if/for 内的 yield 则仍要更新（它们引用块内中间值）。
+4. **updateCloneMapping 为什么不需要再跳过 yieldValues？** 主循环 `scf.yield` 的 operand 是 loop-carried 迭代参数，不应被重映射到克隆副本。旧版用 `yieldValues` 集合显式跳过；main-dev 改为"克隆范围本身排除主循环 terminator"，yield 不在 `curOps` 里，自然不会进入重映射——用范围界定替代了逐值过滤。嵌套 if/for 内的 yield 仍要更新（它们引用块内中间值）。
 
 5. **CUBE 和 Vector 删除策略为什么不同？** Vector 核内 op 大多无存储副作用，SSA use 判断即可；CUBE 核有搬移/同步的存储顺序约束，必须用 `AliasAnalysis` 构建的存储依赖图确认"同 block 内没有后续依赖 op"才能删。
 

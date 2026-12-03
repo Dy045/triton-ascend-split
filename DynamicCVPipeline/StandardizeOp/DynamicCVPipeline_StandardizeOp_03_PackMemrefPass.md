@@ -61,48 +61,56 @@ static void packAllCustomOpUnits(ModuleOp moduleOp) {
 - 先一次性 walk 收集所有 custom op（避免边打包边遍历的迭代器失效），再逐个 `packCustomOpUnit`；
 - 每个 custom op 独立打包，互不影响。
 
-### 3.3 `packCustomOpUnit`（L106-L134）
+### 3.3 `packCustomOpUnit`（main-dev 改为 `std::variant` 分派）
 
 ```cpp
 static void packCustomOpUnit(hivm::CustomOp customOp) {
-  auto anaRes = CustomOpAnalysis::get(customOp);   // 1. 分析
-  if (llvm::failed(anaRes)) {                       // 2. 分析失败 → 跳过
-    LDBG("warning: failed to analyze " << customOp);
-    return;
-  }
-  auto &ana = anaRes.value();
-  auto scopeOp = packScopeOp(ana.relevantOps);     // 3. 打包
-  if (!scopeOp) {                                   // 4. 打包失败 → 保持未打包
-    // 未打包也安全：buffer 仍是 raw to_tensor 链，
-    // OpClassifier 的 matchToTensorPattern 依旧能识别
-    LDBG("failed to pack scope: " << customOp << "; fallback to default");
-    return;
-  }
-  // 5. 打 kCoreType（UNDETERMINED 时不打）
-  if (ana.coreType != UNDETERMINED) {
-    scopeOp->setAttr(kCoreType,
-        StringAttr::get(scopeOp->getContext(), coreTypeToString(ana.coreType)));
+  auto anaRes = CustomOpAnalysis::get(customOp);   // 分析：variant<CustomOpAnalysis, CoreType>
+  // main-dev：分析失败不再静默跳过，而是返回"仅 coreType"，只给 customOp 本身打标
+  auto [opToMark, coreType] = std::visit(
+      llvm::makeVisitor(
+          [&customOp](CoreType ct) -> std::pair<Operation *, CoreType> {
+            return std::make_pair(customOp, ct);   // 打包不了，至少标记原 op
+          },
+          [](CustomOpAnalysis ana) -> std::pair<Operation *, CoreType> {
+            auto scopeOp = packScopeOp(ana.relevantOps);
+            if (!scopeOp)                            // 打包失败 → 退回原 op
+              return std::make_pair(ana.customOp, ana.coreType);
+            return std::make_pair(scopeOp, ana.coreType);
+          }),
+      anaRes);
+
+  if (coreType != UNDETERMINED) {                    // 权威标记，UNDETERMINED 留空
+    opToMark->setAttr(kCoreType, StringAttr::get(opToMark->getContext(),
+                                                 coreTypeToString(coreType)));
   }
 }
 ```
 
 **要点**：
-- 分析失败或打包失败都**静默降级**（不 fallback、不报错）：保持 custom op 未打包，后续 OpClassifier 仍能通过 raw `to_tensor` 链识别它；
+- **main-dev 关键变化**：`CustomOpAnalysis::get` 返回 `std::variant<CustomOpAnalysis, CoreType>`。当 `collectBuffers` 失败（buffer 链不满足打包条件）时返回**裸 coreType**——此时不打包，但把 `kCoreType` 打在 custom op 本身。旧版这里是直接 return，等于放弃了核型信息；
+- 打包失败（`packScopeOp` 返回空）同样降级为"只给 customOp 打标"，不再整体丢弃；
 - 打 `kCoreType` 是**权威标记而非 hint**：`OpClassifierPass` 一旦看到已存在的 `ssbuffer.core_type` 就绝不会重新着色。因此 `UNDETERMINED`（= 无法确定核型）时**必须留空**，让 OpClassifier 按数据流分类，否则会把本可优化的 op 错误地钉死在错误核型上。
 
-### 3.4 依赖分析：`CustomOpAnalysis::get`（CustomOpUtils.cpp L171-L183）
+### 3.4 依赖分析：`CustomOpAnalysis::get`（CustomOpUtils.cpp，main-dev 增强）
 
 ```cpp
-FailureOr<CustomOpAnalysis> CustomOpAnalysis::get(hivm::CustomOp customOp) {
+std::variant<CustomOpAnalysis, CoreType>
+CustomOpAnalysis::get(hivm::CustomOp customOp) {
   CustomOpAnalysis result(customOp);
   result.determineCoreType();              // 从 hivm.tcore_type 推导 coreType
-  if (result.collectBuffers().failed())    // 分类 tensor/memref operand
-    return failure();
-  result.collectRelevantOps();             // 收集打包所需的 op 集
+  if (result.collectBuffers().failed())    // 分类 tensor/memref operand 失败
+    return result.coreType;                // → 退化为"只返回核型"
+  result.collectRelevantOps();
   result.determineLoadOrUnknown();         // 从 pipe 判断 load/store/unknown
   return result;
 }
 ```
+
+**main-dev 对 `collectRelevantOps` 的两处增强**（决定"哪些 op 能被打包"）：
+
+1. **`collectToTensorThroughViewLikeOpInterface`**：本地 buffer 到 `to_tensor` 之间允许存在**同 block、单 use** 的 view-like 链（如 `memref.memory_space_cast`），这些 cast 一并收入 `relevantOps`。语义上等价于旧版的 `alloc -> to_tensor`，但覆盖了带地址空间转换的真实 IR；
+2. **`moveToTensorAfterConvertLayout`**：当 unit 的输出 `to_tensor` 后面紧跟 `hivm.convert_layout` 时，把布局转换**克隆到 memref 侧**（以 memref 类型 clone，结果类型换成对应的 memref layout），再让 `to_tensor` 前移复用——这样布局转换也进入打包单元，且 bufferization 能沿 memref 链找回 custom buffer，不会卡在"不可 bufferize 的 tensor 转换"上。保留原 `to_tensor` 的 restrict/writable 等标注。
 
 - `determineCoreType`（L40-L61）：读 `hivm.tcore_type`——`CUBE`→`CUBE_ONLY`、`VECTOR`→`VECTOR_ONLY`、`CUBE_AND_VECTOR`→`CUBE_AND_VECTOR`；`CUBE_OR_VECTOR`/无属性 → 保持 `UNDETERMINED`（不钉核，让 OpClassifier 决定，避免把 op 拆成 CUBE/VECTOR 两份）。
 - `collectBuffers`（L67-L95）：遍历 custom op 的所有 tensor/memref operand，用 `traceMemDef` 溯源到 source memref：若是 `func.func` 的 block argument → 记入 `gmBuffers`（全局内存）；若是 `memref.alloc` → 记入 `localBuffers`（本地 buffer）；溯源到非函数 block argument → `failure`（无法归类，放弃分析）。

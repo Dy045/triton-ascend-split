@@ -8,10 +8,13 @@
 > - [`ProcessArgs.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/ProcessArgs.cpp)（Step 1：共享 iter_arg 拆分）
 > - [`CreateIfOps.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/CreateIfOps.cpp)（Step 2：每 block 建 if）
 > - [`InitDependentMap.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/InitDependentMap.cpp)（Step 3：依赖映射 + if DAG）
-> - [`UpdateLoopOps.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateLoopOps.cpp)（Step 4：扩展循环 + PIPE_S）
-> - [`UpdateConditionInfo.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateConditionInfo.cpp)（Step 5：构造 if 条件）
+> - [`UpdateLoopOps.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateLoopOps.cpp)（Step 4：扩展循环 iter_arg）
+> - [`UpdateConditionInfo.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateConditionInfo.cpp)（Step 5：构造 if 条件，main-dev 新 preload 方案）
 > - [`UpdateLoopIterTimes.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateLoopIterTimes.cpp)（Step 6：扩展迭代次数）
 > - [`SplittedIfWrapSsbufIf.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/SplittedIfWrapSsbufIf.cpp)（Step 7：用 splitted_if 条件包装 ssbuffer.if）
+> - [`ProcessLoopInvariantRead.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/ProcessLoopInvariantRead.cpp)（Step 8，main-dev 新增：循环不变量 V→C 读等待下沉）
+> - `CrossCorePattern.cpp` / `OuterEventSchedule.cpp`（main-dev 新增：跨核模式分析与外层事件调度后处理）
+> - `UpdateConditionInfoLegacy.cpp` / `UpdateLoopIterTimesLegacy.cpp` / `UpdateLoopOpsLegacy.cpp`（main-dev：上游旧实现原样保留，供 legacy kernel 使用）
 >
 > 流水线位置：`AllocMultiCache`（L82）之后、`SeparateMemoryFromCompute`（L84）之前。此时多缓冲已分配、轮询结构已注入，本 Pass 把"缓冲是否可用"的**轮询条件**真正落地为 `scf.if` 上的可执行表达式，并打通 CUBE/Vector 两侧的流水线握手。
 
@@ -26,12 +29,24 @@
 1. **去共享**：保证每个 block 拥有独立的 op 和独立的状态变量（不共享），这是"每个 block 单独控流"的前提；
 2. **建 if**：每个 block 一个 `scf.if`，全部运算包进 then 分支，else 分支用 loop iter_arg 作默认值兜底；
 3. **建依赖**：从 `ssbuffer.cross_deps` / `ssbuffer.intra_deps` 属性还原依赖图，构建 if 块 DAG，检测循环，收集 `flowOpt` 流水线重叠候选；
-4. **扩展循环**：给主循环追加三类 extra iter_arg——**block 计数器**（跟踪每 block 当前迭代）、**核内依赖计数**（跟踪每依赖组缓冲占用）、**tensor iter_arg 计数**（跟踪跨迭代张量依赖）；并插入 `PIPE_S` 核间同步（flag 15）；
-5. **算条件**：基于计数变量构造 if 条件——核间用 SSBuffer 指针数组计数（输入 `loaded>0`、输出 `loaded<producer_num`），核内用 loop iter_arg 计数（输入 `>0`、输出 `<producer_num`），tensor 迭代依赖用 `==1/==0` 判断，全部 And 合并后重建 if；
-6. **扩迭代**：按依赖距离 `consumer_idx - producer_idx + 1` 计算所需缓冲数，用分数交叉相乘比较取最大值，把 for 循环迭代次数扩展为 `ceil(iter * requiredBuffers / x) + ifCount`，保证依赖有足够缓冲空间；
-7. **包装 splitted_if**：`SplitIfByBlockId` 拆出的 `splitted_if` 与 `AllocMultiCache` 注入的 `ssbuffer.if` 是**两个独立 if**，本步把 splitted_if 的条件提升、用它的条件新建外层 if 把 ssbuffer.if 包进 then 分支，使分裂后的块共享同一个循环迭代分派条件。
+4. **扩展循环**：给主循环追加三类 extra iter_arg——**block 计数器**（跟踪每 block 当前迭代）、**核内依赖计数**（跟踪每依赖组缓冲占用）、**tensor iter_arg 计数**（跟踪跨迭代张量依赖）；`PIPE_S` 核间同步（flag 15）在 main-dev 移入新 `UpdateConditionInfo` 的 preload 方案中统一插入；
+5. **算条件**：main-dev 分两条路径——
+   - **新 preload 方案**（默认）：以**计算块**为粒度分配 SSBuffer 计数槽（`BlockCounterSlot`，base 24B、stride 8B，Vector 侧双份 +1024），构建块级跨核边（`CrossCoreBlockEdge`），并给出 preload 就绪条件（同核更高层块之间的计数比较）；
+   - **Legacy 方案**（黑名单 kernel / outer main loop 模式）：复用上游旧实现（`UpdateConditionInfoLegacy.cpp`），逐依赖边计数 + `flowOpt` 放松；
+6. **扩迭代**：按依赖距离计算所需缓冲数，扩展 for 循环迭代次数（新实现 735 行，旧实现保留为 `UpdateLoopIterTimesLegacy.cpp`）；
+7. **包装 splitted_if**：把 splitted_if 的条件提升、用它的条件新建外层 if 把 ssbuffer.if 包进 then 分支（outer 事件循环内跳过——空事件也必须走一遍 ready/credit 协议）；
+8. **不变量读下沉（Step 8，main-dev 新增）**：`ProcessLoopInvariantReadPass` 把循环不变的 Vector→Cube 读等待下沉到循环内第一个消费点，减少每轮无谓等待；
+9. **outer 模式后处理**：成功后依次执行 `issueOuterProducerBeforeWait`、`sinkOuterScoreMultiplication`、`selectOuterRowSeeds`、`sinkOuterTilePublication`（见 10 篇）。
 
-**7 个子 Pass 顺序执行，任意失败统一 fallback**（AddControlFlowCondition.cpp L138-L143）。
+**方案选择**（main-dev）：
+
+```cpp
+const bool useLegacyConditions =
+    !enableNormalPreload || CVPipeline::hasOuterMainLoop(module);
+// enableNormalPreload = !blacklisted（14 个 legacy kernel 见 3.3）
+```
+
+即：黑名单 kernel 或 outer main loop 模式 → Legacy 三件套（`UpdateLoopOpsPassLegacy` + `UpdateConditionInfoPassLegacy` + `UpdateLoopIterTimesPassLegacy`）；其余 kernel → 新三件套。任意失败统一 fallback（`ERRCODE_FAILED`）。
 
 ---
 
@@ -116,57 +131,99 @@ void AddControlFlowConditionPass::runOnOperation() {
   pm.addPass(std::move(processArgsPass));
   // Step2: Create if ops based on block_id
   ...
-  // Step6: Update for loop iteration times based on intraCoreDependentMap
-  std::unique_ptr<UpdateLoopIterTimesPass> updateLoopIterTimesPass(
-      new UpdateLoopIterTimesPass());
-  updateLoopIterTimesPass->setConditionInfo(&info);
-  pm.addPass(std::move(updateLoopIterTimesPass));
+  // === main-dev：方案选择 ===
+  constexpr llvm::StringLiteral legacyKernel[] = {
+      "_sdpa_infer_kernel", "fwd_kernel", "parallel_nsa_compression_bwd_kernel_dkv",
+      "kernel_sda_bwd_q_up", "itc07_tp7_iterarg_c_user_v", "chunkwise_bwd_kernel_dhg",
+      "chunk_kda_bwd_kernel_intra", "paged_decode_fd_kernel",
+      "chunk_gated_delta_rule_fwd_kernel_h_blockdim64", "merge_fwd_bwd_kernel",
+      "_swa_bwd_dq_kernel", "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+      "chunk_gated_delta_rule_fwd_h_blockdim128_fused", "_swa_bwd_dkdv_kernel",
+  };
+  bool blacklisted = /* 扫描 func 名是否命中 legacyKernel */;
+  unsigned mainLoopCount = 0;
+  const bool corePairMainLoop = hasCorePairMainLoop(module, mainLoopCount);
+  const unsigned mainLoopPairs = countCorePairMainLoops(module);
+  const CrossCorePattern pattern = analyzeCrossCorePattern(module);   // 仅报告，不再门控
+  const bool enableNormalPreload = !blacklisted;
+  const bool useLegacyConditions =
+      !enableNormalPreload || CVPipeline::hasOuterMainLoop(module);
+
+  if (useLegacyConditions) {
+    // Step4/5/6：上游旧实现（逐依赖边计数 + flowOpt）
+    pm.addPass(UpdateLoopOpsPassLegacy);
+    pm.addPass(UpdateConditionInfoPassLegacy);
+    pm.addPass(UpdateLoopIterTimesPassLegacy);
+  } else {
+    // Step4/5/6：新实现（块级计数 + preload 方案）
+    pm.addPass(UpdateLoopOpsPass);              // 扩展循环 iter_arg（不再插 PIPE_S）
+    pm.addPass(UpdateConditionInfoPass);        // 块级 SSBuffer 计数槽 + preload 条件 + PIPE_S
+    pm.addPass(UpdateLoopIterTimesPass);        // 迭代次数扩展（新实现）
+  }
 
   // Step7: Use the splitted_if condition to wrap each ssbuffer.if.
-  std::unique_ptr<SplittedIfWrapSsbufIfPass> splittedIfWrapSsbufIfPass(
-      new SplittedIfWrapSsbufIfPass());
-  splittedIfWrapSsbufIfPass->setConditionInfo(&info);
-  pm.addPass(std::move(splittedIfWrapSsbufIfPass));
+  pm.addPass(SplittedIfWrapSsbufIfPass);
+
+  // Step8（main-dev 新增）：循环不变量 V→C 读等待下沉到首个循环内消费点
+  pm.addPass(createProcessLoopInvariantReadPass());
 
   if (failed(runPipeline(pm, module))) {
-    LDBG("Pass failed!");
-    if (!CVPipeline::hasFallbackAttr(module)) {
-      CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
-    }
+    CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
+  } else if (CVPipeline::hasOuterMainLoop(module)) {
+    // outer 模式后处理
+    issueOuterProducerBeforeWait(module);
+    sinkOuterScoreMultiplication(module);
+    selectOuterRowSeeds(module);
+    sinkOuterTilePublication(module);
   }
 }
 ```
 
 **要点**：
-- **`ControlFlowConditionInfo info` 是跨子 Pass 的共享内存**：主 Pass 创建局部对象，用 `setConditionInfo(&info)` 指针传给需要它的子 Pass（`CloneOps` 不需要）。所有依赖映射、计数器索引在子 Pass 之间流动；
+- **`ControlFlowConditionInfo info` 是跨子 Pass 的共享内存**：主 Pass 创建局部对象，用 `setConditionInfo(&info)` 指针传给需要它的子 Pass（`CloneOps` 不需要）。所有依赖映射、计数器索引在子 Pass 之间流动；main-dev 新增 `blockCounterSlots` / `crossCoreBlockEdges` / `preloadVectorBlocks` / `preloadCubeBlocks` 等字段（见 07 篇）；
 - **先检查 fallback 短路**：上游已回退则直接 return，避免在坏 IR 上继续改；
-- **统一兜底**：任意子 Pass 失败，`runPipeline` 返回 failure，置 `ERRCODE_FAILED`。
+- **统一兜底**：任意子 Pass 失败，`runPipeline` 返回 failure，置 `ERRCODE_FAILED`；
+- **`hasCorePairMainLoop` / `countCorePairMainLoops`**：新 preload 方案要求"每核一个 main loop、成对同 id"（CUBE/Vector 锁步）；`analyzeCrossCorePattern` 只用于诊断打印（`pattern.shape`/`pipelines`/`entries`），不再决定方案选择。
 
-### 3.3 legacyKernel 特判（L117-L126）
+### 3.3 legacyKernel 特判与方案选择（AddControlFlowCondition.cpp L388-L500）
 
 ```cpp
 constexpr llvm::StringLiteral legacyKernel[] = {
-    "chunk_gated_delta_rule_fwd_kernel_h_blockdim128"};
-bool useLegacyConditions = false;
-for (auto &op : module.getOps()) {
-  auto funcOp = llvm::dyn_cast<func::FuncOp>(&op);
-  if (funcOp && llvm::is_contained(legacyKernel, funcOp.getSymName())) {
-    useLegacyConditions = true;
-    break;
-  }
-}
+    "_sdpa_infer_kernel",
+    "fwd_kernel",
+    "parallel_nsa_compression_bwd_kernel_dkv",
+    "kernel_sda_bwd_q_up",
+    "itc07_tp7_iterarg_c_user_v",
+    "chunkwise_bwd_kernel_dhg",
+    "chunk_kda_bwd_kernel_intra",
+    "paged_decode_fd_kernel",
+    "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "merge_fwd_bwd_kernel",
+    "_swa_bwd_dq_kernel",
+    "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+    "chunk_gated_delta_rule_fwd_h_blockdim128_fused",
+    "_swa_bwd_dkdv_kernel",
+};
 ```
 
-**要点**：`UpdateConditionInfo` 内部会根据 `useLegacyConditions` 走不同的条件构造路径（旧 kernel 兼容逻辑）。代码在此预扫描 module 是否包含该历史 kernel 名。
+**要点**：
+
+- 黑名单由 1 个扩到 **14 个**：这些都是"上游旧实现验证过、新 preload 方案尚未覆盖"的 kernel 形态；
+- `useLegacyConditions = !enableNormalPreload || hasOuterMainLoop(module)`：outer main loop 调度建立在旧条件方案（静态序号调度 + 原生 credit 握手）之上，新 preload 方案不建模它，因此 outer 模式一律走 Legacy；
+- **Legacy 三件套是旧实现原样搬迁**（`UpdateLoopOpsLegacy.cpp` 743 行 / `UpdateConditionInfoLegacy.cpp` 2129 行 / `UpdateLoopIterTimesLegacy.cpp` 1388 行），保证黑名单 kernel 行为与上游完全一致；新实现独立演进，互不影响。
 
 ---
 
 ## 四、流程总结
 
-### 4.1 六个子 Pass 的流水
+### 4.1 子 Pass 的流水（main-dev：方案选择 + Step8）
 
 ```
 AddControlFlowConditionPass
+  ├─ 预分析：verifyControlFlowPrerequisites / legacyKernel 黑名单（14 个）
+  │         / hasCorePairMainLoop / countCorePairMainLoops / analyzeCrossCorePattern（仅诊断）
+  ├─ 方案选择：useLegacyConditions = 黑名单 || hasOuterMainLoop(module)
+  │
   ├─► Step0: CloneOps               每个 block 克隆先前 block 的 op（反向遍历）
   │         ├─► validateBlockIdsConsecutive   校验 block_id 连续无交错
   │         ├─► cloneOpsInMainLoop            反向克隆 + 拓扑排序
@@ -174,40 +231,27 @@ AddControlFlowConditionPass
   │         └─► validateClonedOpsInVector     Vector 主循环禁止残留 tensor 型克隆
   ├─► Step1: ProcessArgs            拆分跨 block 共享的 iter_arg
   │         ├─► updateIndependentCondsInWhileBlocks  while 的 condition 依赖链按 block 克隆
-  │         └─► processSharedIterArgs         共享 arg → 每个非 owner block 一个独立新 arg
+  │         ├─► processSharedIterArgs         共享 arg → 每个非 owner block 一个独立新 arg
+  │         └─► processOuterEventControl（main-dev）outer 事件状态机整体克隆（不逐 arg 克隆）
   ├─► Step2: CreateIfOps            每个 block 一个 scf.if（%true 占位）
-  │         ├─► computeYieldValues            then 用块内逃逸值，else 用 loop iter_arg
-  │         ├─► createIfInMainLoop            建 if + 移 op 到 then + 替换外部 uses
-  │         └─► info->blockCounterNums        block 数量记录（供 UpdateLoopOps 分配计数器）
   ├─► Step3: InitDependentMap       kCrossCoreDeps/kIntraDeps 属性 → 依赖映射 + DAG
-  │         ├─► initCrossCoreDependentMap     跨核 consumer->producer 组（按主循环过滤）
-  │         ├─► initIntraCoreDependentMap     核内 per 主循环 consumer->producers
-  │         ├─► computeProducerBufferCount    统计 producer 数（flowOpt 阈值判断用）
-  │         ├─► buildIfBlockDAG               if 块间边（CrossCore/IntraCore）
-  │         ├─► detectCycle                   DFS 三色检测，有环 → ERRCODE_IGNORED
-  │         └─► collectFlowOptIfOpPairs       深度=3 的节点成对 → flowOpt 重叠
-  ├─► Step4: UpdateLoopOps          扩展主循环 + 核间同步
-  │         ├─► analyzeTensorIterArgDependencies  tensor iter_arg 的 producer/consumer if
-  │         ├─► deriveBlockCountersFromIfOps      block 数 → blockCounterNums（兜底）
-  │         ├─► addBlockCountersAndInnerDepConds  追加计数器/核内依赖计数 iter_arg
-  │         └─► insertInterCorePipeS              插入 PIPE_S sync（flag 15）
-  ├─► Step5: UpdateConditionInfo    构造每个 if 的真实条件
-  │         ├─► allocSSBuffer                   核间计数缓冲（Vector0:0.., Vector1:1024..）
-  │         ├─► collectDependencyBuffers        依赖组 → buffer 索引映射
-  │         ├─► setCrossCoreCondition           SSBuffer 计数条件（输入>0, 输出<prod_num）
-  │         ├─► setIntraCoreCondition           iter_arg 计数条件（含 tensor 迭代依赖）
-  │         ├─► setFlowOptCondition             第三节点重叠条件（counter 下界/上界）
-  │         └─► combineConditions               And 合并 + 重建 if + 更新 yield
-  └─► Step6: UpdateLoopIterTimes    扩展循环迭代次数
-            ├─► GetMainLoopIdToLoopOpMap        mainloop_id -> [CUBE loop, Vector loop]
-            ├─► ComputeMainLoopTimes            per loop 计算 ifCount + requiredBuffers/x
-            ├─► UpdateForLoopIteration          同 id 两侧取 max，克隆 for 换新 upperBound
-            ├─► replaceForOpCounterInIfOps      用 cntArgs 替换归纳变量
-            └─► UpdateWhileLoopCondition        while 条件按 per-block arg 克隆合并 OR
-  └─► Step7: SplittedIfWrapSsbufIf   用 splitted_if 条件包装 ssbuffer.if
-            ├─► checkCanWrap                   遍历主循环收集 (ssbuffer.if, 唯一 splitted_if)
-            ├─► splittedIfWrapSsbufIf          hoist 条件 + 新建外层 if 包 ssbuf.if + else 重建
-            └─► unwrapSplittedIf               展开 splitted_if 的 then 到外层并删除
+  │         └─► detectCycle 有环 → ERRCODE_IGNORED；collectFlowOptIfOpPairs 深度=3
+  ├─► Step4/5/6：二选一
+  │    ├─ 新方案（默认）
+  │    │   ├─ UpdateLoopOps：追加 block 计数器 / 核内依赖计数 / tensor iter_arg（不再插 PIPE_S）
+  │    │   ├─ UpdateConditionInfo：块级 SSBuffer 计数槽（base 24/stride 8/Vector 双份）
+  │    │   │     + CrossCoreBlockEdge 块级跨核边 + preload 就绪条件 + PIPE_S（flag 15）
+  │    │   └─ UpdateLoopIterTimes：迭代次数扩展（新实现 735 行）
+  │    └─ Legacy 方案（黑名单 / outer 模式）
+  │        ├─ UpdateLoopOpsLegacy：旧扩展 + PIPE_S 插入
+  │        ├─ UpdateConditionInfoLegacy：逐依赖边计数 + flowOpt
+  │        └─ UpdateLoopIterTimesLegacy：旧迭代扩展
+  ├─► Step7: SplittedIfWrapSsbufIf   用 splitted_if 条件包装 ssbuffer.if
+  │         └─ outer 事件循环内跳过（空事件也要走 ready/credit 协议）
+  └─► Step8: ProcessLoopInvariantRead（main-dev 新增）
+            └─ 循环不变 Vector→Cube 读等待下沉到循环内第一个消费点
+  └─ outer 模式后处理（成功后）：issueOuterProducerBeforeWait → sinkOuterScoreMultiplication
+            → selectOuterRowSeeds → sinkOuterTilePublication
 ```
 
 ### 4.2 与前后 Pass 的协作
@@ -239,3 +283,9 @@ AddControlFlowConditionPass
 9. **整个 Pass 的 fallback 策略？** 每个子 Pass 内部失败即 `setFallbackAttr(ERRCODE_FAILED)`；DAG 有环置 `ERRCODE_IGNORED`（与 FAILED 区分：IGNORED 表示"不做流水线也正确，只是没优化"）。主 Pass 入口与子 Pass 都先检查 `hasFallbackAttr` 短路，保证幂等。
 
 10. **为什么需要 SplittedIfWrapSsbufIf（Step7）？** `SplitIfByBlockId` 依据 block_id 把 if 拆成多个 `kSplittedIf`（分裂块），而 `AllocMultiCache` 又为每个传输依赖注入 `ssbuffer.if`（多缓冲轮询）。两者本是一体却被拆成了**两个独立 if**，导致同一个块内既有"分裂分派"又有"缓冲轮询"两层条件。本 Step 用 splitted_if 的条件新建外层 if 把 ssbuffer.if 包进 then，再展开原 splitted_if——最终一个块只剩**一个**迭代分派 if（外层分裂条件）+ 内部多缓冲轮询，语义对齐"分裂后的块共享同一循环迭代条件"。
+
+11. **main-dev 为什么同时保留两套 Step4/5/6 实现？**
+    新 preload 方案（块级 SSBuffer 计数槽 + 块级跨核边 + preload 就绪条件 + PIPE_S 内聚）在多数 kernel 上同步更少、握手更轻；但 14 个 legacy kernel 与 outer main loop 模式依赖旧方案的逐依赖边计数与静态序号语义。整套旧实现原样搬到 `*Legacy.cpp`，按 kernel 黑名单 / outer 标志严格二选一：新方案独立演进不影响存量，旧方案行为与上游逐位一致，出问题可灰度回退。
+
+12. **Step8 `ProcessLoopInvariantRead` 为什么要专门做？**
+    循环不变量（每轮相同的 Vector→Cube 读）如果在循环前就 wait 一次，看似"提前"，实际会让 CUBE 在每轮都重复等待一个本可只等一次的数据；若等待放在循环体开头，又会阻塞后续本可并行的块。该 Step 把这类等待**下沉到循环内第一个真正消费它的点**：既保留"只等一次"的语义（值已在循环外就绪），又不在循环入口制造无谓的同步屏障。

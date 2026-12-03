@@ -241,6 +241,8 @@ void ScalarClosure::collectScalarClosure(Value val) {
 
 **收集边界**（三层过滤）：tensor 值不收（走 yield）；alloc/alloca 不收；定义块必须是 block 或 parentBlock。**main-dev 新增第二个构造 `ScalarClosure(Block*, ArrayRef<Operation*>, bool includeParent)`**，供 `ExpLoadPatternPass` 直接传 block + 关闭 includeParent 使用。`capture`（L95-L141）只克隆组内没有的标量并打组 block_id。
 
+**main-dev：outer 事件模式下克隆体内部 id 同步**——`capture` 在克隆标量 op 后，若当前处于外层事件循环（`hasOuterMainLoop(module)` 且外层 `scf.for` 带 `ssbuffer.outer_event_control_count`），且被克隆 op 是**带 region 的容器**（如 `scf.if`），则把克隆体内所有与原 op 同 id（`kBlockId` 等于原值）的嵌套 op 一并改成新组 block_id。原因：outer 模式下外层事件的调度分组依赖"容器与其内部 op 同组"；若只改容器 id、内部 op 还留在旧组，`MergeOuterVectorBlock` 的混合 id 检查会把整组降级为不可合并，或导致事件 carry 顺序错乱。不同 id 的嵌套组（已被显式分给其他组）保持自身身份，不覆盖。
+
 ### 3.7 依赖分析 `analyzeDependencies`（L921-L971）
 
 ```cpp
@@ -367,6 +369,11 @@ materializeCandidate(CandidateIf &c, ComputeBlockIdManager &bm,
 ### 3.10 占位值生成 `createPlaceholderValue`（L1068-L1244）
 
 类型分派策略与旧版一致：tensor 追溯真实源（matmul/fill+empty/root tensor）否则 `tensor.empty + fill`；标量 `arith.constant 0`；memref 分 memory_space/stride 走 alloc/alloca + reinterpret_cast。辅助 `createMatmulPlaceHolderValue`（L1030-L1063）、`getRootTensor`（L1005-L1028）、`getRootMemRef`（L980-L1001）。
+
+**main-dev 两处占位值变化**：
+
+1. **outer 事件模式下共享 matmul 输出存储**：`createMatmulPlaceHolderValue` 中，若外层 `scf.for` 带 `ssbuffer.outer_event_control_count`，且 `tensor.empty` 源就在 `if` 的 then 块内、无动态尺寸，则**把该 empty 移到 `if` 之前并直接复用**，不再新建占位 empty。原因：outer 事件的活跃/非活跃分支必须共享同一块 matmul 输出存储（未写入的独立 L0C 占位没有 buffer 生命周期，后端无法为它分配资源）；共享后两个分支引用同一 buffer，语义等价于"分支可能不写，但存储唯一"；
+2. **静态形状强制**：新建 `tensor.empty` 占位值时要求 `tensorType.hasStaticShape()`，动态形状直接 `failure`。占位链（empty + fill + 选择性 yield）依赖静态 shape 才能在后续 bufferization 中确定块大小；动态 shape 的占位无法保证正确性，宁可让上层保守回退。
 
 ### 3.11 辅助函数族（L1246-L1337, L1339-L1465）
 

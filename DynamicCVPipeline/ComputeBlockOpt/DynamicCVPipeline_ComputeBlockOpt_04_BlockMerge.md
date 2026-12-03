@@ -244,32 +244,40 @@ return true;
 
 **`findToTensorDeps`（L192-L208）**：只认 `bufferization::ToTensorOp`——因为 `Cube` 依赖 `CubePre` 的**内存 → 张量**桥（CubePre 写内存、Cube 读回张量）。这正是跨块依赖环的源头。
 
+**main-dev 对 MergeComputeBlock 的重构**（`ComputeBlock` 结构与候选规则）：
+
+1. **块级图内联化**：新增 `ComputeBlock{id, coreType, ops, preds, succs, inEdgeSrcOps}` 结构。建图时同时记录 **跨块边的源 op**（`inEdgeSrcOps[predBlk].insert(src)`），为后续"只克隆环上真正需要的 def"提供精确集合（旧版靠 `collectAllDeps` 全量回溯）；
+2. **候选规则改为"VECTOR 边 + 唯一 CUBE 前驱"**：`VectorMergeEdge{predV, succV}` 要求 `predV` 的 tensor 结果**只被 `succV` 消费**、`predV` 恰有一个 CUBE 前驱（`findOnlyCubeNeighbour`），且该 CUBE 前驱的 GM 来源可验证；
+3. **GM 来源校验 `isToTensorFedByGlobalCopy`**：`CubePre → Cube` 边上的 `to_tensor` 必须由**从全局内存 copy** 的 `memref.copy` 喂入（沿 view 链 `collectViewOpsAndCheckGlobalMemory` 回溯到 func 参数）；本地/中间 buffer 的 to_tensor 不允许作为克隆破环对象，避免把私有计算错误地复制到 CUBE；
+4. **克隆可回滚**：`CrossCubeCloneRecord` 记录所有克隆 op 与被重定向的 `(operand, 原值)` 对；`cloneOpCrossCubeDep` 之后若环检查/合并失败，`rollback` 恢复操作数、逆序 erase 克隆 op 并从 `bm` 中 `forgetOp` —— 旧版克隆是"一次性的"，失败即整体 fallback；新版可以安全跳过这一对候选、继续尝试其他候选。
+
 ### 3.3 MergeCubeBlockPass（MergeCubeBlock.cpp）
 
 **做什么**：合并 **CUBE 块之间**——两个 CUBE 块如果**共享输入或输出节点**且**同深度**（软件流水线的同一层），合并成一个 CUBE 块。用 `BlockDependencyGraph` 做块级依赖分析。
 
-**入口 `runOnOperation`（L58-L108）**：
+**入口 `runOnOperation`（main-dev 精简）**：
 
 ```cpp
-// 黑名单 kernel 检查（L65-L72）：命中 → kMergeComputeBlockApplied=false + 直接返回
-for (auto funcOp : moduleOp.getOps<func::FuncOp>())
-  if (kDisableMergeCubeKernel.contains(funcOp.getSymName())) {
-    moduleOp->setAttr(kMergeComputeBlockApplied, false);
-    return;
-  }
+// 黑名单 kernel 检查：命中 → 直接返回（不再写 kMergeComputeBlockApplied）
+static const llvm::DenseSet<llvm::StringRef> kDisableMergeCubeKernel = {
+    "chunk_kda_bwd_kernel_intra",
+    "flex_attention_backward_dq_kernel",
+};
+if (kDisableMergeCubeKernel.contains(funcOp.getSymName())) return;
 
-// walkMainLoop 找主循环体（L82-L89），失败 → fallback
+// walkMainLoop 找主循环体，失败 → fallback
 if (failed(CVPipeline::SplitIf::walkMainLoop(moduleOp, ...))) {
   setFallbackAttr(moduleOp, ERRCODE_FAILED); return;
 }
 
-bool mergedAny = false;
+// main-dev：mergedAny 记账整体删除，processBlock 不再携带该参数
 for (Block *block : mainLoopBlocks)
-  if (failed(processBlock(block, memGraph, bm, mergedAny))) {  // 失败 → fallback
+  if (failed(processBlock(block, memGraph, bm))) {    // 失败 → fallback
     setFallbackAttr(moduleOp, ERRCODE_FAILED); return;
   }
-if (!mergedAny) moduleOp->setAttr(kMergeComputeBlockApplied, false);  // L102-L105
 ```
+
+**main-dev 变化**：黑名单从 6 个 kernel 缩减为 2 个（`_attn_bwd` / `kernel_sdpa_bwd_q` / `_sdpa_infer_kernel` / `pcb06_tc02_c2v2v2c_chain` / `parallel_deltaformer_bwd_kernel_qk` 已移出）——新增的"链式 matmul"合并规则覆盖了这些场景；`mergedAny` / `kMergeComputeBlockApplied` 记账随属性机制删除。
 
 **注意**：黑名单与 `MergeComputeBlock` 的白名单**互补**——`MergeCubeBlock` 用黑名单（大多数 kernel 都允许，只有已知有问题的禁用）。合并失败 → **fallback**（与 `MergeComputeBlock` 跳过不同——CUBE 块合并是"常规路径"，失败说明结构异常）。
 
@@ -306,19 +314,51 @@ mergedAny = mergeCount > 0;
 
 **要点（L196-L217 注释很关键）**：`mergeBlocks` 已经通过 `bm` 改写了 source 的 block_id，**不是事务性的**——所以 `rebuildAfterMerge` 一旦失败，图和 bm 就处于不一致状态，必须**整个 pass 报错**（不能只跳过这对）。`erase` 之后 source 指针悬空，但只用于值比较/删除，不解引用。
 
-**`canMergeBlocks`（L230-L264）**——三个条件全过才可并：
+**`canMergeBlocks`（main-dev 重写）**——两条可合并路径，外加环检查：
 
 ```cpp
-// 条件 1：双方都是 CUBE 块（L236-L238）
+// 条件 1：双方都是 CUBE 块
 if (!target || !source || !target->isCube || !source->isCube) return false;
-// 条件 2：有公共输入或输出节点（L241-L245）
-if (!hasCommonInputOrOutput(target, source, graph)) return false;
-// 条件 3：合并无环（L248-L252）
+
+// main-dev：路径 A = "同深度 + 公共 Vector 邻居"；路径 B = "链式 matmul"
+bool sameDepthWithCommonIO =
+    hasCommonInputOrOutput(target, source, graph) &&
+    hasSameDepth(target, source, graph);
+if (!sameDepthWithCommonIO && !feedsMatmul(target, source, bm))
+  return false;
+
+// 条件 2：合并无环
 if (!checkNoCycle(target, source, graph, memGraph, bm)) return false;
-// 条件 4：同深度（L255-L259）
-if (hasSameDepth(target, source, graph)) return true;
-return false;
+return true;
 ```
+
+**`feedsMatmul`（main-dev 新增，链式 matmul 合并）**：
+
+```cpp
+// 从 consumer 块内所有 matmul 的 DpsInputs 出发，沿 SSA 回溯乘法来源
+// 若在 producer 块里找到 matmul（该 matmul 没有 VECTOR 用户）→ 可合并
+static bool feedsMatmul(const BlockNode *producer, const BlockNode *consumer,
+                        ComputeBlockIdManager &bm) {
+  worklist = consumer 内 matmul 的 inputs;
+  while (worklist) {
+    def = pop;
+    if (def 不在 consumer 块) continue;
+    blockId = bm.getBlockIdByOp(def);
+    if (blockId 不是 consumer/producer) continue;
+    if (isa<linalg::MatmulOp>(def)) {
+      if (blockId == producer) {
+        if (def 有 VECTOR 用户) return false;   // 乘数被 VECTOR 用了，不能并
+        foundProducer = true;
+      }
+      continue;
+    }
+    worklist += def 的 operands;
+  }
+  return foundProducer;
+}
+```
+
+**意图**：`c1 → c2` 两个 CUBE 块即使**没有公共 Vector 邻居、深度不同**，只要 `c2` 的乘法输入（穿透 cast/trans 等中间 op）来自 `c1`，合并后就是一条连续的 L0C 复用链（`c1` 的结果不必落地、直接当 `c2` 的输入/累加），流水线按同一 CUBE 块调度。约束"producer matmul 不能有 VECTOR 用户"：一旦中间结果还被 VECTOR 消费，合并会让 VECTOR 消费者与 CUBE 链的时序纠缠，得不偿失。
 
 **`hasCommonInputOrOutput`（L327-L352）**：把双方的 preds/succs **过滤到"异类型块"**（`getBlocksOfDifferentType` L300-L313——只留与当前 CUBE 块类型不同的块，即 Vector 邻居），再求交。**共享同一个 Vector 上游或下游** = 这两个 CUBE 块服务于同一条 Vector 数据流 → 值得合并。
 
@@ -376,6 +416,26 @@ return success();
 - **`tryMergeBlocks` 失败 → `setFallbackAttr`（L137）**：这是唯一一个"合并失败直接 fallback"的 pass。原因：matmul 结果同时被 input 和 init 使用是**结构前提**，如果合并不成（有环）说明依赖结构异常，继续优化会产出错误分块。
 
 **设计意图**：L0C 是 CUBE 的片上累加器。`matmul1 结果 → matmul2 的 init` 意味着 matmul2 可以直接在 L0C 里累加；同时结果又作为 input 意味着数据还在 L0C/附近可复用。合并两个块让 lowering 阶段能识别这个 L0C 复用链，**避免一次核内搬移**。
+
+### 3.5 MergeSmallBlockPass（main-dev 增量）
+
+**做什么**：把"计算 op 数 ≤ `MIN_VF_SIZE`(3)"的小 VECTOR 块并入上游 VECTOR 块，减少流水级数与跨块传输。
+
+**main-dev 三处变化**：
+
+1. **遍历顺序由"程序序"改为"拓扑序"**：`getBlockIdsInProgramOrder` 换成 `getBlockIdsInTopoOrder`——用 `BlockDependencyGraph` 建块级图 + Kahn 拓扑排序（`std::set<int>` 就绪集，按 id 稳定选取），并检测残余非零入度（有环 → `setFallbackAttr` 而非静默继续）。旧版按 IR 出现顺序处理，块被重排后顺序不代表依赖，可能先并下游再并上游导致漏并或成环；
+2. **允许"单 CUBE 前驱"场景的合并**：旧版只要检测到"小块的输入来自 CUBE"（`haveCubeLink`）就直接放弃候选。新增 `allowMergeWithSingleCubePredecessor` 允许受约束的模式：
+   ```
+   c1 → v1 → v2
+   c1 → c2 → v2
+   ```
+   `v2` 恰有一个 CUBE 前驱 `c2`、`c2` 的唯一前驱是 `c1`、`v2` 除 `v1` 外无其他 VECTOR 前驱、`v1` 恰有一个无前驱的 CUBE 前驱 `c1`——此时 `v1` 与 `v2` 可以合并（`v2` 不会因为等待 CUBE 而破坏流水对齐）；
+3. **`collectUpstream` / `collectDownstream` / core type 判定统一改用 `getCoreTypeOfSimpleOpOrCf`**（main-dev 查询接口收口），并删除了 `isTensorComputeOpLegacy` / `isDirectInlineBrcArithUser` / `isFillEliminableByInlineBrc` 等本地副本，统一调用 Common 的 `CVPipeline::isTensorComputeOp`——计算量统计口径与 MergeComputeBlock / Reorder 等保持一致。
+
+### 3.6 新增的两个合并 Pass（详见 08 篇）
+
+- **`MergeParallelVectorBlockPass`**：把"独立 VECTOR 块 A、独立 CUBE 块 C → 纯 elementwise VECTOR 块 B（依赖恰为 A、C）"中的 A 并入 B（共享流水级）。要求 loop 内恰有一个这样的 stage pair、A/C 均无块内前驱、A/C 的块消费者只有 B、合并无环；
+- **`MergeOuterVectorBlockPass`**：outer main loop 模式下的外层 VECTOR 块合并（含事件 recurrence seed 下沉、task-local GM load 识别、围栏 op 保守排序），末尾同文件实现 `ReorderOuterEventCarryPass`。
 
 ---
 

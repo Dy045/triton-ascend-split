@@ -10,6 +10,8 @@
 
 ## 一、这个子 Pass 在做什么
 
+> **main-dev 重要变化**：本 Pass 现在**只做 iter_arg 扩展**（504 行），第 4 块 **PIPE_S 核间同步插入已整体移出**——新 preload 方案把它并入 `UpdateConditionInfo`（块级计数槽初始化前后用 flag 15 包住握手），旧实现（含 PIPE_S 四象限布局）原样保留在 [`UpdateLoopOpsLegacy.cpp`](../../../third_party/ascend/lib/DynamicCVPipeline/AddControlFlowCondition/UpdateLoopOpsLegacy.cpp)（743 行），供 legacy kernel / outer 模式使用。下文 3.10-3.12 描述的 PIPE_S 逻辑属于 **Legacy 行为**，新路径不再执行。
+
 `CreateIfOps` 造好了 if 骨架，`InitDependentMap` 造好了依赖图。但主循环本身**还缺两样东西**才能支撑真实控流：
 
 1. **计数状态**：每个 block 需要一个"迭代计数"、每条核内依赖需要一个"依赖计数"、每个 tensor 跨迭代依赖需要一个"消费计数"——这些都必须成为主循环的 **iter_arg**（loop-carried），由 `UpdateConditionInfo` 在 if 条件里读写；
@@ -20,9 +22,9 @@
 1. **分析 tensor 迭代依赖**（`analyzeTensorIterArgDependencies`）：找 tensor 型 iter_arg 的 producer if / consumer if，记录 `info->tensorIterArgDepsMap`（每个 consumer 对应一个独立计数 iter_arg）；
 2. **推导 block 计数**（`deriveBlockCountersFromIfOps`）：`blockCounterNums` 为空时从 `ssbuffer.if` 数量补推导；
 3. **扩展主循环 iter_arg**（`addBlockCountersAndInnerDepConds`）：按三类 extra arg（block counters / inner dep conds / tensor iter args）重建 for/while，追加 iter_arg 与对应 init 值，并把新旧索引映射、依赖映射一并迁移到新 op；
-4. **插入 PIPE_S 核间同步**（`insertInterCorePipeS`）：按 scope 类型（CUBE/Vector）与 `kVectorFirst` 标记，在主循环内外插入 `SyncBlockSet`/`SyncBlockWait`，flag id 固定为 15。
+4. ~~**插入 PIPE_S 核间同步**~~（main-dev 移到 `UpdateConditionInfo` 的 preload 方案；Legacy 版本仍保留 `insertInterCorePipeS`，按 scope 类型与 `kVectorFirst` 在循环内外插 `SyncBlockSet`/`SyncBlockWait`，flag 15）。
 
-**一句话**：给主循环装上"计数器 iter_arg"和"核间握手"，让后续条件注入有状态可读、流水线启动有对齐可依。
+**一句话**：给主循环装上"计数器 iter_arg"，让后续条件注入有状态可读；核间握手由 `UpdateConditionInfo` 统一负责。
 
 ---
 

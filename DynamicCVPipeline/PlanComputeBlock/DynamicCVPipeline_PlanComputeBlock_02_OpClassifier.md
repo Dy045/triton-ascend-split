@@ -234,9 +234,11 @@ int OpClassifierPass::patternMatchCUBE() {
 
 - `matchToTensorPattern`（L214-L242）：matmul 输入来自 `bufferization.to_tensor` → to_tensor 及其 memref 定义 op 都标 CUBE 并入种子。特判：带 `MayImplicitTransposeWithLastAxis` 注解的（末轴隐式转置）和 `ExtractLoadStore` 链上的保持 VECTOR。
 - `matchTransposePattern`（L274-L306）：matmul 输入来自 `linalg.transpose` → transpose 本身标 CUBE；其输入若来自 bufferization 方言（排除 `AllocTensorOp`）或 `tensor.empty` 才继续标记为种子（上游链保守，避免 CUBE 过度扩张）。
-- `matchFillPattern`（L324-L331）：matmul 的 DpsInit 来自 `linalg.fill` → fill 标 CUBE。
+- `matchFillPattern`（L324-L331，main-dev 收紧）：matmul 的 DpsInit 来自 `linalg.fill` → fill 标 CUBE。**新增前提：fill 只能作为 INIT（DpsInit）使用**——若 fill 结果同时被任何 matmul 当作 **DpsInput**（`operandNumber < getNumDpsInputs()`）使用，则放弃标记。原因：作为 A/B 输入的 fill 是"零矩阵参与乘法"，属于 VECTOR 侧语义（可被常量折叠/走其他路径），不能因为同值还当了某 matmul 的 init 就被强行钉在 CUBE。
 - `matchEmptyPattern`（L347-L354）：DpsInit 来自 `tensor.empty` → empty 标 CUBE。
 - `matchBroadcastPattern`（L390-L441）：DpsInit 来自 `linalg.broadcast`（A*B+C 的 bias 表）→ 校验：结果单用户、`getBTSizeFromValidBroadcastOp` 有效且 ≤ `CACHE_TABLE_BUFFER_SIZE`(4096) → broadcast 标 CUBE。同时沿链处理 `expand_shape`（`extractMmadBiasFromPotentialUnitDimExpand`，L368-L389，处理 unit-dim expand，标 CUBE 入 `inBroadcastChain`）和 `arith.extf`（f16→f32 的扩展，标 CUBE）。
+
+**main-dev 新增 fixpipe 输出 cast 种子**：`matchFixpipeOutputCastPatterns()`（在 `patternMatchCUBE` 尾部调用）遍历全部 op，用 Common 的 `matchFixpipeOutputCast` 匹配 `f32 matmul → [NZ16 layout/scalar scale] → f16 cast` 链；命中的 `foldedOps`（layout / scale / cast）全部 `markCube`，并把入口 op 记入 `fixpipeOutputCastOps`。作用：fixpipe cast 由 CUBE 的 FIXPIPE 单元产生，**必须留在 CUBE 侧**，其后第一个 VECTOR 消费者才是 CUBE→VECTOR 的真实边界。
 
 **下游三个 pattern**：`matchStorePattern`（hivm.store）、`matchExtractSlicePattern`（extract_slice + 其后的 store/materialize）、`matchMaterializePattern`（bufferization.materialize_in_destination）。作用：保证 matmul 结果写出也走 CUBE，CUBE 侧一次成型，减少跨核搬运。
 
@@ -366,6 +368,7 @@ int OpClassifierPass::propagateVectorUpstream() {
           isa<linalg::MatmulOp>(def) || isa<scf::SCFDialect>(def->getDialect()))
         continue;                          // 预设类/matmul/scf 都是传播墙
       if (skipIterArgInits.count(def)) continue;   // iter_arg init 不泄 VECTOR
+      if (fixpipeOutputCastOps.contains(def)) continue;  // main-dev：fixpipe 输出 cast 是 CUBE 边界
       vecVisited.insert(def);
       opCoreTypes[def] |= OP_VECTOR_ONLY;  // 位或：CUBE+VECTOR → CUBE_AND_VECTOR
       vecQueue.push(def);
@@ -376,7 +379,8 @@ int OpClassifierPass::propagateVectorUpstream() {
 ```
 
 - 从所有 VECTOR op 出发向上传播：被 VECTOR 消费的上游数据必须也能在 VECTOR 侧生成。
-- **传播墙（main-dev 三墙）**：`preClassifiedOps`（预设类权威）、`linalg.matmul`（只能 CUBE）、scf 方言（控制流不标 VECTOR）。
+- **传播墙（main-dev 四墙）**：`preClassifiedOps`（预设类权威）、`linalg.matmul`（只能 CUBE）、scf 方言（控制流不标 VECTOR）、`fixpipeOutputCastOps`（fixpipe 产生的 cast/scale/layout 链）。
+- **main-dev 新增 `fixpipeOutputCastOps` 墙**：该集合由 `matchFixpipeOutputCastPatterns` 填充。fixpipe 输出 cast 物理上由 CUBE 的 FIXPIPE 单元产生，若被 VECTOR 消费者向上染色成 CUBE_AND_VECTOR，Step 7 会把它克隆到 VECTOR 侧——等于让 VECTOR 重做一次量化/布局转换，既多余又可能改变数值。因此显式阻断：cast 链保持 CUBE-only，**cast 的消费者才是跨核边界**。
 - **新增 `skipIterArgInits` 逻辑**：当 `cur` 是循环时，其 iter_arg 对应的 init 定义 op 会被豁免——因为这些 init 的归属应由"body 内消费者"决定，而不是被"循环外部的 VECTOR 消费者"反向染色。**唯一例外**是 `isVectorProducerOp` 判定的纯 VECTOR 生产者 recurrence（yield 值来自真正的 VECTOR 计算 op，而 matmul 输入只读它），此时 init 必须保持可 VECTOR 化，Step 7 才能把它分裂并把 VECTOR 克隆绑定到循环。
 - `isVectorProducerOp(def)`（L1720-L1731）：region 容器（`getNumRegions() > 0`）直接排除（它们的 op 级类型不可信），`isTensorArithOrMathOp` 为真、或 `getCoreType == OP_VECTOR_ONLY` 才算纯 VECTOR 生产者。
 - 位或语义：若上游已是 CUBE_ONLY，`|= OP_VECTOR_ONLY` 后变成 CUBE_AND_VECTOR——这就是"共享 op"的发现机制，交给 Step 7 分裂。
@@ -560,3 +564,9 @@ OpClassifierPass
 
 10. **为何 `patternMatchCUBE` 单独把 MNE 计数器 store 提前标 CUBE？**
    `SplitMatmulPass` 插入的 MNE guard 计数器 store（`kMNEStore0` 清零 store、`kCoupledMatmulAndStore` 配对 store 1）必须与 matmul 同侧（CUBE）执行，否则跨核同步会被错位到 VECTOR。它们没有直接的 matmul 邻接关系（不在上游/下游常规 pattern 覆盖范围内），所以要单独扫属性提前标 CUBE 并（配对 store）纳入种子传播；带配对标记的 matmul 则跳过下游 pattern 匹配，避免重复入种子。
+
+11. **fixpipe 输出 cast 为什么必须钉死在 CUBE（`fixpipeOutputCastOps` 墙）？**
+    `matmul(f32) → convert_layout(NZ16)/MulF(scale) → trunc f16` 这条链是 FIXPIPE 单元的硬件输出格式转换，只能发生在 CUBE 侧。若不设墙，VECTOR 消费者向上 BFS 会把它染成 CUBE_AND_VECTOR，Step 7 克隆后 VECTOR 侧要重做一遍量化+布局转换：多余且数值可能不一致。设墙后，"cast 的第一个 VECTOR 消费者"成为唯一跨核边界，与 `FuseNZSoftmax` 的融合边界也保持一致。
+
+12. **`matchFillPattern` 为什么要求 fill 只能作为 INIT 使用？**
+    fill 既可能是 matmul 的累加器初值（DpsInit，CUBE 语义），也可能是被乘的零矩阵（DpsInput，VECTOR 语义）。新检查：只要 fill 有任何一处作为 matmul 的 DpsInput 使用，就不标 CUBE 种子。否则一个"零矩阵常量"会因为兼任某处 init 而把整条 VECTOR 输入链拖进 CUBE，阻塞 VECTOR 侧布局优化。
